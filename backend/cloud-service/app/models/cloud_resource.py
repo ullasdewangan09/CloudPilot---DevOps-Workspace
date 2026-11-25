@@ -302,8 +302,20 @@ class CloudSyncJob(Base):
         server_default="[]"
     )
 
-    # Worker ownership and execution tracking (Phase 3B.7)
+    # Worker ownership and execution tracking (Phase 3B.7 & 3B.8)
     worker_id = Column(
+        String(100),
+        nullable=True,
+        index=True
+    )
+
+    lease_token = Column(
+        String(100),
+        nullable=True,
+        index=True
+    )
+
+    correlation_id = Column(
         String(100),
         nullable=True,
         index=True

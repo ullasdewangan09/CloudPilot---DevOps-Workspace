@@ -30,6 +30,7 @@ from app.core.config import CACHE_TTL_SUMMARY, CACHE_TTL_LIST, CACHE_TTL_SYNC_ST
 from app.providers.aws import AWSProvider
 from app.providers.aws.session import AWSSessionManager, AWSSessionError
 from app.services.resource_sync import ResourceSyncEngine, AsyncSyncRunner, ConcurrentSyncError
+from app.core.correlation import get_current_correlation_id
 
 logger = logging.getLogger(__name__)
 
@@ -398,12 +399,13 @@ def trigger_account_sync(
             detail=f"A synchronization job ({active_job.id}) is already running for this cloud account."
         )
 
-    # Create the CloudSyncJob in PENDING state
+    # Create the CloudSyncJob in PENDING state with correlation context
     job = engine.create_sync_job(
         cloud_account_id=account.id,
         workspace_id=account.workspace_id,
         sync_type=st_val,
-        triggered_by_user_id=current_user_id
+        triggered_by_user_id=current_user_id,
+        correlation_id=get_current_correlation_id()
     )
 
     # For durable architecture (Phase 3B.7), jobs are persisted as PENDING in PostgreSQL

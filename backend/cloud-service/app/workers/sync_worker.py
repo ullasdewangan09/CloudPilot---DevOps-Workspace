@@ -30,16 +30,22 @@ from app.core.config import (
     WORKER_GRACEFUL_SHUTDOWN_TIMEOUT,
 )
 from app.core.database import SessionLocal, init_db
+from app.core.logging import (
+    get_logger,
+    setup_logging,
+    set_correlation_context,
+    clear_correlation_context,
+)
 from app.models.cloud_resource import CloudSyncJob, SyncStatus
 from app.services.job_queue import JobQueueService
-from app.services.resource_sync import ResourceSyncEngine, RecoverableSyncError, SyncJobNotFoundError
-
-logger = logging.getLogger("cloudpilot.sync_worker")
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
+from app.services.resource_sync import (
+    ResourceSyncEngine,
+    RecoverableSyncError,
+    SyncJobNotFoundError,
+    LeaseLostError,
 )
+
+logger = get_logger("cloudpilot.sync_worker")
 
 
 class CloudSyncWorker:
@@ -95,7 +101,7 @@ class CloudSyncWorker:
         """Returns True if worker is active and not terminating."""
         return not self._stop_requested.is_set()
 
-    def _heartbeat_ticker(self, job_id: uuid.UUID) -> None:
+    def _heartbeat_ticker(self, job_id: uuid.UUID, lease_token: Optional[str] = None) -> None:
         """Background thread that pulses heartbeat timestamp while a job is running."""
         while not self._heartbeat_stop.is_set() and not self._stop_requested.is_set():
             self._heartbeat_stop.wait(self.heartbeat_interval)
@@ -108,24 +114,27 @@ class CloudSyncWorker:
                     updated = JobQueueService.update_heartbeat(
                         db=db,
                         job_id=job_id,
-                        worker_id=self.worker_id
+                        worker_id=self.worker_id,
+                        lease_token=lease_token
                     )
                     if updated:
                         logger.debug(f"Heartbeat pulsed for job {job_id} by {self.worker_id}")
                     else:
-                        logger.debug(f"Heartbeat skipped (job {job_id} no longer running)")
+                        logger.warning(
+                            f"Heartbeat skipped (job {job_id} no longer running or lease lost by {self.worker_id})"
+                        )
                         break
                 finally:
                     db.close()
             except Exception as exc:
                 logger.warning(f"Error pulsing heartbeat for job {job_id}: {exc}")
 
-    def _start_heartbeat(self, job_id: uuid.UUID) -> None:
+    def _start_heartbeat(self, job_id: uuid.UUID, lease_token: Optional[str] = None) -> None:
         """Starts the background heartbeat ticker thread for the current job."""
         self._heartbeat_stop.clear()
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_ticker,
-            args=(job_id,),
+            args=(job_id, lease_token),
             daemon=True,
             name=f"heartbeat-{job_id}"
         )
@@ -138,31 +147,96 @@ class CloudSyncWorker:
             self._heartbeat_thread.join(timeout=2.0)
         self._heartbeat_thread = None
 
-    def _execute_job(self, job_id: uuid.UUID) -> Optional[CloudSyncJob]:
+    def _execute_job(
+        self,
+        job_id: uuid.UUID,
+        lease_token: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+        workspace_id: Optional[uuid.UUID] = None,
+        cloud_account_id: Optional[uuid.UUID] = None,
+    ) -> Optional[CloudSyncJob]:
         """
         Executes a claimed synchronization job with isolated database session and
-        heartbeat tracking. Handles transient retries and terminal failures.
+        heartbeat tracking. Handles transient retries, lease loss, and terminal failures.
         """
         with self._current_job_lock:
             self._current_job_id = job_id
 
-        self._start_heartbeat(job_id)
+        # If metadata was not passed directly, hydrate from DB
         db = self.session_factory()
+        try:
+            if not lease_token or not correlation_id:
+                job_record = db.query(CloudSyncJob).filter(CloudSyncJob.id == job_id).first()
+                if job_record:
+                    lease_token = lease_token or job_record.lease_token
+                    correlation_id = correlation_id or job_record.correlation_id
+                    workspace_id = workspace_id or job_record.workspace_id
+                    cloud_account_id = cloud_account_id or job_record.cloud_account_id
+        except Exception as hyd_err:
+            logger.debug(f"Could not hydrate job metadata for job {job_id}: {hyd_err}")
+
+        # Set execution correlation context
+        set_correlation_context(
+            correlation_id=correlation_id,
+            job_id=str(job_id),
+            workspace_id=str(workspace_id) if workspace_id else None,
+            cloud_account_id=str(cloud_account_id) if cloud_account_id else None,
+            worker_id=self.worker_id,
+        )
+
+        self._start_heartbeat(job_id, lease_token=lease_token)
 
         try:
-            logger.info(f"Worker '{self.worker_id}' beginning execution of job {job_id}")
-            engine = ResourceSyncEngine(db)
+            logger.info(
+                f"Worker '{self.worker_id}' beginning execution of job {job_id}",
+                extra={
+                    "operation": "job_start",
+                    "job_id": str(job_id),
+                    "lease_token": lease_token,
+                    "worker_id": self.worker_id,
+                    "component": "sync_worker",
+                }
+            )
+            engine = ResourceSyncEngine(db, worker_id=self.worker_id, lease_token=lease_token)
             result_job = engine.execute_sync(job_id=job_id, raise_on_recoverable=True)
             logger.info(
                 f"Worker '{self.worker_id}' successfully completed job {job_id} "
-                f"with status '{result_job.status}'"
+                f"with status '{result_job.status}'",
+                extra={
+                    "operation": "job_completed",
+                    "job_id": str(job_id),
+                    "status": result_job.status,
+                    "worker_id": self.worker_id,
+                    "component": "sync_worker",
+                }
             )
             return result_job
+
+        except LeaseLostError as lease_exc:
+            logger.warning(
+                f"Worker '{self.worker_id}' lost lease for job {job_id}: {lease_exc}. "
+                "Halting execution without mutating job state.",
+                extra={
+                    "operation": "lease_lost",
+                    "job_id": str(job_id),
+                    "worker_id": self.worker_id,
+                    "error_code": "LEASE_LOST",
+                    "component": "sync_worker",
+                }
+            )
+            return None
 
         except RecoverableSyncError as rec_exc:
             logger.warning(
                 f"Recoverable error during job {job_id} on worker '{self.worker_id}': {rec_exc}. "
-                "Scheduling exponential backoff retry."
+                "Scheduling exponential backoff retry.",
+                extra={
+                    "operation": "job_retry_scheduled",
+                    "job_id": str(job_id),
+                    "worker_id": self.worker_id,
+                    "error_code": "TRANSIENT_AWS_ERROR",
+                    "component": "sync_worker",
+                }
             )
             try:
                 retry_db = self.session_factory()
@@ -184,7 +258,7 @@ class CloudSyncWorker:
             try:
                 fail_db = self.session_factory()
                 try:
-                    engine = ResourceSyncEngine(fail_db)
+                    engine = ResourceSyncEngine(fail_db, worker_id=self.worker_id, lease_token=lease_token)
                     job_to_fail = fail_db.query(CloudSyncJob).filter(CloudSyncJob.id == job_id).first()
                     if job_to_fail and job_to_fail.status == SyncStatus.RUNNING.value:
                         return engine._fail_job(
@@ -201,6 +275,7 @@ class CloudSyncWorker:
         finally:
             self._stop_heartbeat()
             db.close()
+            clear_correlation_context()
             with self._current_job_lock:
                 self._current_job_id = None
 
@@ -232,7 +307,13 @@ class CloudSyncWorker:
 
         if claimed_job:
             # 3. Execute claimed job in its own isolated lifecycle
-            return self._execute_job(claimed_job.id)
+            return self._execute_job(
+                job_id=claimed_job.id,
+                lease_token=claimed_job.lease_token,
+                correlation_id=claimed_job.correlation_id,
+                workspace_id=claimed_job.workspace_id,
+                cloud_account_id=claimed_job.cloud_account_id,
+            )
 
         return None
 
@@ -241,6 +322,7 @@ class CloudSyncWorker:
         Main worker execution loop. Continuously polls and processes jobs
         until stop is requested via signal.
         """
+        setup_logging()
         logger.info(
             f"CloudPilot Sync Worker '{self.worker_id}' started. "
             f"Poll interval: {self.poll_interval}s, Lease: {self.lease_seconds}s"

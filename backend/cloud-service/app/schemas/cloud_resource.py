@@ -103,6 +103,8 @@ class CloudSyncJobResponse(CloudSyncJobBase):
     workspace_id: uuid.UUID
     triggered_by_user_id: Optional[int] = None
     worker_id: Optional[str] = None
+    lease_token: Optional[str] = None
+    correlation_id: Optional[str] = None
     attempts: int = 0
     max_attempts: int = 3
     heartbeat_at: Optional[datetime] = None

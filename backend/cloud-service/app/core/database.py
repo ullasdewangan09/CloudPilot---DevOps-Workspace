@@ -137,6 +137,8 @@ def init_db(target_engine=None):
                 summary JSONB NOT NULL DEFAULT '{}'::jsonb,
                 errors JSONB NOT NULL DEFAULT '[]'::jsonb,
                 worker_id VARCHAR(100),
+                lease_token VARCHAR(100),
+                correlation_id VARCHAR(100),
                 attempts INTEGER NOT NULL DEFAULT 0,
                 max_attempts INTEGER NOT NULL DEFAULT 3,
                 heartbeat_at TIMESTAMPTZ,
@@ -153,6 +155,9 @@ def init_db(target_engine=None):
         conn.execute(text("ALTER TABLE cloud_sync_jobs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 3;"))
         conn.execute(text("ALTER TABLE cloud_sync_jobs ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;"))
         conn.execute(text("ALTER TABLE cloud_sync_jobs ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ;"))
+        # Phase 3B.8 Idempotent Migration: Add fencing lease_token and correlation_id columns
+        conn.execute(text("ALTER TABLE cloud_sync_jobs ADD COLUMN IF NOT EXISTS lease_token VARCHAR(100);"))
+        conn.execute(text("ALTER TABLE cloud_sync_jobs ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(100);"))
 
         conn.execute(text("""
             CREATE INDEX IF NOT EXISTS ix_cloud_sync_jobs_workspace_id
@@ -175,4 +180,12 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_cloud_sync_jobs_running_heartbeat
             ON cloud_sync_jobs (status, heartbeat_at)
             WHERE status = 'running';
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sync_jobs_correlation_id
+            ON cloud_sync_jobs (correlation_id);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sync_jobs_lease_token
+            ON cloud_sync_jobs (lease_token);
         """))

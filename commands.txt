@@ -78,6 +78,9 @@ pytest backend/cloud-service/tests/test_redis_cache.py -v
 # Run Cloud Sync Worker & Durable Recovery tests specifically (Phase 3B.7):
 pytest backend/cloud-service/tests/test_sync_worker.py -v
 
+# Run Observability, Monitoring & Reliability tests specifically (Phase 3B.8):
+pytest backend/cloud-service/tests/test_observability.py -v
+
 # Measure coverage for Auth Service:
 pytest backend/auth-service/tests --cov=app --cov-report=term-missing
 
@@ -229,7 +232,35 @@ docker compose stop cloud-sync-worker
 pytest backend/cloud-service/tests/test_sync_worker.py -v
 
 -------------------------------------------------------------------------------
-11. INTERACTIVE PORTALS & DOCUMENTATION URLS
+11. OBSERVABILITY, METRICS & OPERATIONAL HEALTH (PHASE 3B.8)
+-------------------------------------------------------------------------------
+# Prometheus Metrics Exposition Endpoint:
+curl http://localhost:8001/metrics
+
+# Liveness Probe (process responsiveness):
+curl http://localhost:8001/health/live
+
+# Readiness Probe (PostgreSQL connectivity & degraded Redis status):
+curl http://localhost:8001/health/ready
+
+# Backward-Compatible Overall Health Check:
+curl http://localhost:8001/health
+
+# Trigger sync with custom correlation tracking headers:
+curl -X POST http://localhost:8001/api/v1/cloud/accounts/<account-id>/sync \
+  -H "Authorization: Bearer <jwt-token>" \
+  -H "X-Request-ID: req-abc-123" \
+  -H "X-Correlation-ID: corr-xyz-789" \
+  -H "Content-Type: application/json" \
+  -d '{"sync_type": "full"}'
+
+# Structured Logging Configuration:
+# Set LOG_FORMAT=json for single-line JSON logs with correlation context (default).
+# Set LOG_FORMAT=text for human-readable colorized terminal logs.
+# Set LOG_LEVEL=DEBUG | INFO | WARNING | ERROR.
+
+-------------------------------------------------------------------------------
+12. INTERACTIVE PORTALS & DOCUMENTATION URLS
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs
@@ -242,4 +273,13 @@ http://localhost:8000/login
 
 # Cloud Service Health Check Endpoint:
 http://localhost:8001/health
+
+# Cloud Service Liveness Probe:
+http://localhost:8001/health/live
+
+# Cloud Service Readiness Probe:
+http://localhost:8001/health/ready
+
+# Cloud Service Prometheus Metrics:
+http://localhost:8001/metrics
 ===============================================================================

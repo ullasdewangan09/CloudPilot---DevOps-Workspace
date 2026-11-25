@@ -10,7 +10,6 @@ Responsibilities:
 6. Safe transaction lifecycle with PostgreSQL as authoritative queue.
 """
 
-import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Tuple, Dict, Any
@@ -26,8 +25,9 @@ from app.core.config import (
     WORKER_MAX_RETRY_DELAY_SECONDS,
     WORKER_BACKOFF_FACTOR,
 )
+from app.core.logging import get_logger, correlation_id_ctx, request_id_ctx
 
-logger = logging.getLogger(__name__)
+logger = get_logger("cloudpilot.job_queue")
 
 
 class JobQueueService:
@@ -90,9 +90,13 @@ class JobQueueService:
                 db.rollback()
                 return None
 
-            # Transition state atomically
+            # Transition state atomically with unique fencing lease token
+            lease_token = str(uuid.uuid4())
             job.status = SyncStatus.RUNNING.value
             job.worker_id = worker_id
+            job.lease_token = lease_token
+            if not job.correlation_id:
+                job.correlation_id = correlation_id_ctx.get() or request_id_ctx.get() or str(uuid.uuid4())
             job.attempts = (job.attempts or 0) + 1
             job.started_at = now
             job.heartbeat_at = now
@@ -103,7 +107,18 @@ class JobQueueService:
 
             logger.info(
                 f"Worker '{worker_id}' successfully claimed job {job.id} "
-                f"(account={job.cloud_account_id}, sync_type={job.sync_type}, attempt={job.attempts})"
+                f"(account={job.cloud_account_id}, sync_type={job.sync_type}, attempt={job.attempts})",
+                extra={
+                    "operation": "job_claim",
+                    "job_id": str(job.id),
+                    "cloud_account_id": str(job.cloud_account_id),
+                    "workspace_id": str(job.workspace_id),
+                    "worker_id": worker_id,
+                    "lease_token": lease_token,
+                    "correlation_id": job.correlation_id,
+                    "attempt": job.attempts,
+                    "component": "job_queue",
+                }
             )
 
             # Invalidate sync status cache so API clients immediately see RUNNING
@@ -124,11 +139,13 @@ class JobQueueService:
     def update_heartbeat(
         db: Session,
         job_id: uuid.UUID,
-        worker_id: Optional[str] = None
+        worker_id: Optional[str] = None,
+        lease_token: Optional[str] = None
     ) -> bool:
         """
         Refreshes heartbeat_at timestamp for an active running job.
-        Returns True if heartbeat was updated, False if job is no longer running.
+        Validates worker_id and fencing lease_token to guarantee current lease ownership.
+        Returns True if heartbeat was updated, False if lease was lost.
         """
         now = datetime.now(timezone.utc)
         try:
@@ -138,9 +155,21 @@ class JobQueueService:
             )
             if worker_id:
                 query = query.filter(CloudSyncJob.worker_id == worker_id)
+            if lease_token:
+                query = query.filter(CloudSyncJob.lease_token == lease_token)
 
             job = query.first()
             if not job:
+                logger.warning(
+                    f"Heartbeat rejected: worker '{worker_id}' does not hold active lease for job {job_id}",
+                    extra={
+                        "operation": "heartbeat_rejected",
+                        "job_id": str(job_id),
+                        "worker_id": str(worker_id) if worker_id else None,
+                        "lease_token": str(lease_token) if lease_token else None,
+                        "component": "job_queue",
+                    }
+                )
                 return False
 
             job.heartbeat_at = now
@@ -183,6 +212,7 @@ class JobQueueService:
                 job.status = SyncStatus.PENDING.value
                 job.next_retry_at = next_retry
                 job.heartbeat_at = None
+                job.lease_token = None
                 job.errors = list(job.errors or []) + [{
                     "service": "orchestrator",
                     "error": f"Attempt {attempts}/{max_attempts} failed: {error_message}. Retry scheduled in {int(delay)}s.",
@@ -191,14 +221,28 @@ class JobQueueService:
                     "next_retry_at": next_retry.isoformat(),
                     "timestamp": now.isoformat()
                 }]
+                try:
+                    from app.core.metrics import metrics_registry
+                    metrics_registry.record_job_retry(job.sync_type, attempts)
+                except Exception:
+                    pass
                 logger.warning(
                     f"Job {job.id} (account={job.cloud_account_id}) scheduled for retry at "
-                    f"{next_retry.isoformat()} (attempt {attempts}/{max_attempts}, backoff={int(delay)}s)"
+                    f"{next_retry.isoformat()} (attempt {attempts}/{max_attempts}, backoff={int(delay)}s)",
+                    extra={
+                        "operation": "retry_scheduled",
+                        "job_id": str(job.id),
+                        "cloud_account_id": str(job.cloud_account_id),
+                        "attempt": attempts,
+                        "delay_seconds": int(delay),
+                        "component": "job_queue",
+                    }
                 )
             else:
                 job.status = SyncStatus.FAILED.value
                 job.completed_at = now
                 job.heartbeat_at = None
+                job.lease_token = None
                 job.errors = list(job.errors or []) + [{
                     "service": "orchestrator",
                     "error": f"Maximum retry attempts ({max_attempts}) exhausted. Final error: {error_message}",
@@ -282,6 +326,7 @@ class JobQueueService:
                     job.status = SyncStatus.PENDING.value
                     job.next_retry_at = now + timedelta(seconds=delay)
                     job.heartbeat_at = None
+                    job.lease_token = None
                     job.errors = list(job.errors or []) + [{
                         "service": "orchestrator",
                         "error": f"Worker lease expired (no heartbeat for > {lease_seconds}s). Requeued for attempt {attempts + 1}.",
@@ -295,6 +340,7 @@ class JobQueueService:
                     job.status = SyncStatus.FAILED.value
                     job.completed_at = now
                     job.heartbeat_at = None
+                    job.lease_token = None
                     job.errors = list(job.errors or []) + [{
                         "service": "orchestrator",
                         "error": f"Worker crashed or lease expired. Maximum attempts ({max_attempts}) exhausted.",
@@ -309,6 +355,13 @@ class JobQueueService:
                 recovered_count += 1
 
             db.commit()
+
+            if recovered_count > 0:
+                try:
+                    from app.core.metrics import metrics_registry
+                    metrics_registry.record_orphan_recovery(recovered_count)
+                except Exception:
+                    pass
 
             # Invalidate sync status cache for all affected accounts
             try:

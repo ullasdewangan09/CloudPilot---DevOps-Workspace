@@ -1,0 +1,575 @@
+"""
+CloudPilot — Phase 3B.8 Automated Test Suite.
+Observability, Monitoring, Correlation Tracking & Operational Reliability Tests.
+
+Verifies:
+1. Structured JSON logging format and field completeness.
+2. Sensitive credential and secret redaction across loggers and exceptions.
+3. Request and job correlation ID tracking and propagation via ASGI middleware.
+4. Worker lease fencing tokens prevent split-brain execution and stale writes.
+5. Thread-safe Prometheus-compatible metrics registry and exposition format.
+6. Liveness (/health/live) and readiness (/health/ready) probes with degraded dependency handling.
+"""
+
+import json
+import logging
+import uuid
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
+
+import pytest
+from sqlalchemy import text
+from starlette.testclient import TestClient
+
+from app.core.logging import (
+    JSONLogFormatter,
+    TextLogFormatter,
+    redact_sensitive_data,
+    set_correlation_context,
+    clear_correlation_context,
+    request_id_ctx,
+    correlation_id_ctx,
+    job_id_ctx,
+    workspace_id_ctx,
+    cloud_account_id_ctx,
+    worker_id_ctx,
+    setup_logging,
+    get_logger,
+)
+from app.core.correlation import (
+    sanitize_correlation_id,
+    get_current_request_id,
+    get_current_correlation_id,
+    HEADER_REQUEST_ID,
+    HEADER_CORRELATION_ID,
+)
+from app.core.metrics import MetricsRegistry, metrics_registry
+from app.models.cloud_account import CloudAccount
+from app.models.cloud_resource import CloudSyncJob, SyncStatus, SyncType, ResourceType
+from app.services.job_queue import JobQueueService
+from app.services.resource_sync import ResourceSyncEngine, LeaseLostError
+from app.workers.sync_worker import CloudSyncWorker
+from tests.conftest import TestingSessionLocal
+
+
+# ── Fixtures ─────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def test_cloud_account(db, test_workspace):
+    """Seed an active AWS CloudAccount in test_workspace."""
+    account = CloudAccount(
+        workspace_id=test_workspace,
+        provider="aws",
+        name="Observability Production AWS",
+        account_id="123456789012",
+        default_region="us-east-1",
+        role_arn="arn:aws:iam::123456789012:role/CloudPilotDiscoveryRole",
+        external_id="cloudpilot-secret-ext-id",
+        status="active",
+        is_active=True,
+        description="Production AWS for Observability Testing"
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    return account
+
+
+# ==============================================================================
+# 1. STRUCTURED JSON LOGGING & FORMATTING
+# ==============================================================================
+
+def test_json_log_formatter_standard_fields():
+    """Verify JSONLogFormatter generates valid JSON with standard structural fields."""
+    formatter = JSONLogFormatter()
+    record = logging.LogRecord(
+        name="cloudpilot.test",
+        level=logging.INFO,
+        pathname="test_file.py",
+        lineno=42,
+        msg="Processing test operation",
+        args=(),
+        exc_info=None
+    )
+
+    formatted = formatter.format(record)
+    log_dict = json.loads(formatted)
+
+    assert "timestamp" in log_dict
+    assert log_dict["level"] == "INFO"
+    assert log_dict["service"] == "cloud-service"
+    assert log_dict["logger"] == "cloudpilot.test"
+    assert log_dict["message"] == "Processing test operation"
+    assert "component" in log_dict
+
+
+def test_json_log_formatter_correlation_context():
+    """Verify that active correlation contextvars are captured in JSON log output."""
+    formatter = JSONLogFormatter()
+
+    req_id = "req-test-12345"
+    corr_id = "corr-test-67890"
+    j_id = str(uuid.uuid4())
+    w_id = str(uuid.uuid4())
+    a_id = str(uuid.uuid4())
+    wkr_id = "worker-node-1"
+
+    set_correlation_context(
+        request_id=req_id,
+        correlation_id=corr_id,
+        job_id=j_id,
+        workspace_id=w_id,
+        cloud_account_id=a_id,
+        worker_id=wkr_id,
+    )
+
+    try:
+        record = logging.LogRecord(
+            name="cloudpilot.discovery",
+            level=logging.INFO,
+            pathname="sync.py",
+            lineno=10,
+            msg="Discovery started",
+            args=(),
+            exc_info=None
+        )
+
+        formatted = formatter.format(record)
+        log_dict = json.loads(formatted)
+
+        assert log_dict["request_id"] == req_id
+        assert log_dict["correlation_id"] == corr_id
+        assert log_dict["job_id"] == j_id
+        assert log_dict["workspace_id"] == w_id
+        assert log_dict["cloud_account_id"] == a_id
+        assert log_dict["worker_id"] == wkr_id
+    finally:
+        clear_correlation_context()
+
+
+def test_json_log_formatter_operational_attributes():
+    """Verify extra operational attributes (operation, duration_ms, error_code) are serialized."""
+    formatter = JSONLogFormatter()
+    record = logging.LogRecord(
+        name="cloudpilot.sync",
+        level=logging.ERROR,
+        pathname="sync.py",
+        lineno=100,
+        msg="Operation failed",
+        args=(),
+        exc_info=None
+    )
+    record.operation = "sync_discovery"
+    record.duration_ms = 145.8
+    record.error_code = "AWS_AUTH_FAILED"
+    record.status_code = 403
+    record.attempt = 2
+
+    formatted = formatter.format(record)
+    log_dict = json.loads(formatted)
+
+    assert log_dict["operation"] == "sync_discovery"
+    assert log_dict["duration_ms"] == 145.8
+    assert log_dict["error_code"] == "AWS_AUTH_FAILED"
+    assert log_dict["status_code"] == 403
+    assert log_dict["attempt"] == 2
+
+
+def test_text_log_formatter():
+    """Verify human-readable TextLogFormatter renders correlation tags and timestamp."""
+    formatter = TextLogFormatter()
+    set_correlation_context(request_id="req-abc-123", job_id="job-def-456")
+    try:
+        record = logging.LogRecord(
+            name="cloudpilot.api",
+            level=logging.WARNING,
+            pathname="api.py",
+            lineno=50,
+            msg="Degraded cache detected",
+            args=(),
+            exc_info=None
+        )
+        formatted = formatter.format(record)
+        assert "[WARNING]" in formatted
+        assert "[cloudpilot.api]" in formatted
+        assert "req:req-abc-123" in formatted
+        assert "job:job-def-456" in formatted
+        assert "Degraded cache detected" in formatted
+    finally:
+        clear_correlation_context()
+
+
+# ==============================================================================
+# 2. CREDENTIAL & SECRET REDACTION
+# ==============================================================================
+
+def test_redact_aws_access_key():
+    """Verify AWS access key IDs are scrubbed."""
+    raw = "Connecting with access key AKIAIOSFODNN7EXAMPLE to us-east-1"
+    redacted = redact_sensitive_data(raw)
+    assert "AKIAIOSFODNN7EXAMPLE" not in redacted
+    assert "[REDACTED_AWS_KEY]" in redacted
+
+
+def test_redact_aws_secret_key():
+    """Verify AWS secret access keys are scrubbed."""
+    raw = "aws_secret_access_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY' in config"
+    redacted = redact_sensitive_data(raw)
+    assert "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" not in redacted
+    assert "REDACTED" in redacted
+
+
+def test_redact_aws_session_token():
+    """Verify temporary STS session tokens are scrubbed."""
+    token = "AQoDYXdzEJr111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+    raw = f"aws_session_token='{token}'"
+    redacted = redact_sensitive_data(raw)
+    assert token not in redacted
+    assert "REDACTED" in redacted
+
+
+def test_redact_bearer_jwt():
+    """Verify Bearer authorization tokens and JWTs are scrubbed."""
+    jwt_sample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    raw = f"Header Authorization: Bearer {jwt_sample} passed to service"
+    redacted = redact_sensitive_data(raw)
+    assert jwt_sample not in redacted
+    assert "Bearer [REDACTED_JWT]" in redacted
+
+
+def test_redact_passwords_and_db_urls():
+    """Verify plain passwords and database URLs with credentials are scrubbed."""
+    raw_pwd = "password='SuperSecretDBPassword123'"
+    assert "SuperSecretDBPassword123" not in redact_sensitive_data(raw_pwd)
+
+    raw_url = "Connecting to postgresql://postgres:MySecretPass@localhost:5432/cloudpilot_test"
+    redacted_url = redact_sensitive_data(raw_url)
+    assert "MySecretPass" not in redacted_url
+    assert "***:***@" in redacted_url
+
+
+def test_redact_external_id_and_fernet():
+    """Verify AWS external_id and Fernet encryption keys are scrubbed."""
+    raw_ext = "assume_role with external_id='production-secure-uuid-token'"
+    assert "production-secure-uuid-token" not in redact_sensitive_data(raw_ext)
+
+    raw_fernet = "fernet_key='kX9s34-ABCdef_1234567890123456789012345678='"
+    assert "kX9s34-ABCdef_1234567890123456789012345678=" not in redact_sensitive_data(raw_fernet)
+
+
+def test_exception_logging_redacts_secrets():
+    """Verify that exceptions formatted in JSON logs have sensitive credentials scrubbed."""
+    formatter = JSONLogFormatter()
+    try:
+        raise ValueError("Failed connecting with password=SuperTopSecretSecret123 and AKIAIOSFODNN7EXAMPLE")
+    except Exception:
+        import sys
+        record = logging.LogRecord(
+            name="cloudpilot.error",
+            level=logging.ERROR,
+            pathname="error.py",
+            lineno=1,
+            msg="Exception caught",
+            args=(),
+            exc_info=sys.exc_info()
+        )
+        formatted = formatter.format(record)
+        log_dict = json.loads(formatted)
+
+        assert "SuperTopSecretSecret123" not in log_dict["exception"]["message"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in log_dict["exception"]["message"]
+        assert "SuperTopSecretSecret123" not in log_dict["exception"]["stacktrace"]
+
+
+# ==============================================================================
+# 3. REQUEST & JOB CORRELATION TRACKING
+# ==============================================================================
+
+def test_sanitize_correlation_id():
+    """Verify validation and sanitization of incoming correlation IDs."""
+    # Valid alphanumeric and punctuation
+    valid = "req-12345_ABC.678"
+    assert sanitize_correlation_id(valid) == valid
+
+    # Malicious injection attempt (script tags, SQL, spaces)
+    invalid_script = "<script>alert(1)</script>"
+    sanitized = sanitize_correlation_id(invalid_script)
+    assert sanitized != invalid_script
+    assert len(sanitized) == 36  # Generated UUID4 length
+
+    # Overlong string (> 64 chars)
+    overlong = "a" * 100
+    assert len(sanitize_correlation_id(overlong)) == 36
+
+    # None or empty
+    assert len(sanitize_correlation_id(None)) == 36
+    assert len(sanitize_correlation_id("")) == 36
+
+
+def test_correlation_middleware_response_headers(client):
+    """Verify CorrelationMiddleware injects X-Request-ID and X-Correlation-ID into responses."""
+    custom_req_id = "test-req-id-123"
+    custom_corr_id = "test-corr-id-456"
+
+    headers = {
+        HEADER_REQUEST_ID: custom_req_id,
+        HEADER_CORRELATION_ID: custom_corr_id,
+    }
+    response = client.get("/health/live", headers=headers)
+    assert response.status_code == 200
+    assert response.headers.get(HEADER_REQUEST_ID) == custom_req_id
+    assert response.headers.get(HEADER_CORRELATION_ID) == custom_corr_id
+
+
+def test_correlation_middleware_generates_missing_headers(client):
+    """Verify CorrelationMiddleware generates unique IDs when not provided in request."""
+    response = client.get("/health/live")
+    assert response.status_code == 200
+    req_id = response.headers.get(HEADER_REQUEST_ID)
+    corr_id = response.headers.get(HEADER_CORRELATION_ID)
+
+    assert req_id is not None
+    assert corr_id is not None
+    assert len(req_id) == 36
+    assert len(corr_id) == 36
+
+
+def test_api_sync_trigger_persists_correlation_id(client, db, test_cloud_account, test_user):
+    """Verify triggering synchronization propagates and persists correlation_id in database job."""
+    req_id = "api-request-tracking-999"
+    corr_id = "job-correlation-chain-888"
+
+    headers = dict(test_user["headers"])
+    headers[HEADER_REQUEST_ID] = req_id
+    headers[HEADER_CORRELATION_ID] = corr_id
+
+    response = client.post(
+        f"/api/v1/cloud/accounts/{test_cloud_account.id}/sync",
+        json={"sync_type": "ec2"},
+        headers=headers
+    )
+    assert response.status_code == 202
+    data = response.json()
+    job_id = uuid.UUID(data["job_id"])
+
+    # Query database to confirm correlation_id was persisted
+    job_record = db.query(CloudSyncJob).filter(CloudSyncJob.id == job_id).first()
+    assert job_record is not None
+    assert job_record.correlation_id == corr_id
+
+
+# ==============================================================================
+# 4. WORKER LEASE FENCING TOKENS & SPLIT-BRAIN PREVENTION
+# ==============================================================================
+
+def test_worker_claim_assigns_unique_lease_token(db, test_cloud_account):
+    """Verify that claiming a job sets a unique lease_token fencing value."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+    assert job.lease_token is None
+
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    assert claimed is not None
+    assert claimed.id == job.id
+    assert claimed.lease_token is not None
+    assert len(claimed.lease_token) == 36  # UUID4 format
+
+
+def test_stale_worker_heartbeat_rejected_by_fencing_token(db, test_cloud_account):
+    """Verify heartbeat update is rejected when a stale worker provides an outdated lease_token."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    valid_token = claimed.lease_token
+
+    # 1. Heartbeat with valid token succeeds
+    success = JobQueueService.update_heartbeat(db, job.id, worker_id="worker-node-1", lease_token=valid_token)
+    assert success is True
+
+    # 2. Heartbeat with stale token is rejected (returns False)
+    stale_token = str(uuid.uuid4())
+    rejected = JobQueueService.update_heartbeat(db, job.id, worker_id="worker-node-1", lease_token=stale_token)
+    assert rejected is False
+
+
+def test_fencing_token_prevents_stale_finalize_sync(db, test_cloud_account):
+    """Verify ResourceSyncEngine raises LeaseLostError and prevents DB writes if lease_token changed."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    original_token = claimed.lease_token
+
+    # Simulate another worker reclaiming this job with a new lease token
+    claimed.lease_token = str(uuid.uuid4())
+    db.commit()
+
+    # Original worker attempts to finalize using original_token
+    stale_engine = ResourceSyncEngine(db, worker_id="worker-node-1", lease_token=original_token)
+    with pytest.raises(LeaseLostError):
+        stale_engine._finalize_sync(
+            job=job,
+            account=test_cloud_account,
+            scope_results=[]
+        )
+
+
+def test_worker_catches_lease_lost_without_failing_reclaimed_job(db, test_cloud_account):
+    """Verify worker encountering LeaseLostError does not overwrite job state to FAILED."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    original_token = claimed.lease_token
+
+    # Reclaim the job simulating recovery by worker-node-2
+    new_token = str(uuid.uuid4())
+    claimed.lease_token = new_token
+    claimed.worker_id = "worker-node-2"
+    db.commit()
+
+    # Execute original worker with outdated original_token
+    worker = CloudSyncWorker(worker_id="worker-node-1", session_factory=TestingSessionLocal)
+    result = worker._execute_job(job_id=job.id, lease_token=original_token)
+
+    assert result is None  # Gracefully aborted
+
+    # Verify job record was NOT marked FAILED by worker-node-1
+    db.refresh(job)
+    assert job.status == SyncStatus.RUNNING.value
+    assert job.worker_id == "worker-node-2"
+    assert job.lease_token == new_token
+
+
+# ==============================================================================
+# 5. METRICS REGISTRY & PROMETHEUS EXPOSITION
+# ==============================================================================
+
+def test_metrics_registry_counters_and_gauges():
+    """Verify counter increment and gauge setting in MetricsRegistry."""
+    registry = MetricsRegistry()
+
+    # Counter test
+    registry.counter_inc("test_requests_total", 1.0, labels={"status": "200"}, help_text="Total requests")
+    registry.counter_inc("test_requests_total", 2.0, labels={"status": "200"})
+    registry.counter_inc("test_requests_total", 1.0, labels={"status": "500"})
+
+    text_output = registry.generate_prometheus_text()
+    assert "# HELP test_requests_total Total requests" in text_output
+    assert "# TYPE test_requests_total counter" in text_output
+    assert 'test_requests_total{status="200"} 3.0' in text_output
+    assert 'test_requests_total{status="500"} 1.0' in text_output
+
+    # Gauge test
+    registry.gauge_set("test_active_workers", 4.0, help_text="Active workers")
+    text_output = registry.generate_prometheus_text()
+    assert "# HELP test_active_workers Active workers" in text_output
+    assert "# TYPE test_active_workers gauge" in text_output
+    assert "test_active_workers 4.0" in text_output
+
+
+def test_metrics_registry_histograms():
+    """Verify histogram bucket observation and sum/count tracking."""
+    registry = MetricsRegistry()
+    registry.histogram_observe(
+        "test_latency_seconds",
+        0.15,
+        labels={"service": "cloud"},
+        buckets=(0.05, 0.1, 0.25, 0.5, 1.0),
+        help_text="Test latency"
+    )
+    registry.histogram_observe(
+        "test_latency_seconds",
+        0.4,
+        labels={"service": "cloud"},
+        buckets=(0.05, 0.1, 0.25, 0.5, 1.0)
+    )
+
+    text_output = registry.generate_prometheus_text()
+    assert "# TYPE test_latency_seconds histogram" in text_output
+    assert 'test_latency_seconds_bucket{le="0.05",service="cloud"} 0' in text_output
+    assert 'test_latency_seconds_bucket{le="0.1",service="cloud"} 0' in text_output
+    assert 'test_latency_seconds_bucket{le="0.25",service="cloud"} 1' in text_output
+    assert 'test_latency_seconds_bucket{le="0.5",service="cloud"} 2' in text_output
+    assert 'test_latency_seconds_bucket{le="+Inf",service="cloud"} 2' in text_output
+    assert 'test_latency_seconds_count{service="cloud"} 2' in text_output
+
+
+def test_metrics_domain_helpers():
+    """Verify domain recording helpers (record_api_request, record_discovery_run, etc.)."""
+    registry = MetricsRegistry()
+
+    registry.record_api_request("GET", "/health/live", 200, 12.5)
+    registry.record_discovery_run("ec2_instance", True, 0.25)
+    registry.record_resource_stats("ec2_instance", discovered=10, inserted=8, updated=2, deleted=0)
+    registry.record_job_completion("full", "completed", 5.5)
+    registry.record_job_retry("ec2", attempt=1)
+    registry.record_orphan_recovery(recovered_count=3)
+
+    text_output = registry.generate_prometheus_text()
+
+    assert "cloudpilot_http_requests_total" in text_output
+    assert 'status_class="2xx"' in text_output
+    assert "cloudpilot_discovery_runs_total" in text_output
+    assert "cloudpilot_resources_discovered_total" in text_output
+    assert "cloudpilot_sync_job_duration_seconds" in text_output
+    assert "cloudpilot_sync_job_retries_total" in text_output
+    assert "cloudpilot_sync_jobs_recovered_total" in text_output
+
+
+def test_metrics_endpoint_http(client):
+    """Verify HTTP GET /metrics returns valid Prometheus exposition text."""
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "text/plain" in response.headers["content-type"]
+    assert "version=0.0.4" in response.headers["content-type"]
+    assert isinstance(response.text, str)
+
+
+# ==============================================================================
+# 6. HEALTH, READINESS & LIVENESS CHECKS
+# ==============================================================================
+
+def test_liveness_check_endpoint(client):
+    """Verify GET /health/live returns HTTP 200 with alive status."""
+    response = client.get("/health/live")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "alive"
+    assert data["service"] == "cloud-service"
+
+
+def test_readiness_check_success(client):
+    """Verify GET /health/ready returns HTTP 200 when database is healthy."""
+    response = client.get("/health/ready")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "ready"
+    assert data["service"] == "cloud-service"
+    assert data["database"] == "connected"
+    assert data["redis"] in ("connected", "degraded")
+
+
+def test_readiness_check_db_failure(client):
+    """Verify GET /health/ready returns HTTP 503 when database is unavailable."""
+    with patch("app.main.SessionLocal") as mock_session_local:
+        mock_session = MagicMock()
+        mock_session.execute.side_effect = Exception("Connection to PostgreSQL failed")
+        mock_session_local.return_value = mock_session
+
+        response = client.get("/health/ready")
+        assert response.status_code == 503
+        data = response.json()
+        assert data["status"] == "not_ready"
+        assert data["database"] == "disconnected"
+        assert "Connection to PostgreSQL failed" in data["error"]
+
+
+def test_backward_compatible_health_check(client):
+    """Verify legacy GET /health returns HTTP 200 with overall status."""
+    response = client.get("/health")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "healthy"
+    assert data["service"] == "cloud-service"
+    assert data["database"] == "connected"
+    assert "redis" in data

@@ -66,4 +66,12 @@ WORKER_BACKOFF_FACTOR = float(os.getenv("WORKER_BACKOFF_FACTOR", 2.0))
 WORKER_GRACEFUL_SHUTDOWN_TIMEOUT = float(os.getenv("WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", 30.0))
 SYNC_EXECUTION_MODE = os.getenv("SYNC_EXECUTION_MODE", "worker").lower().strip()
 
+# ── Observability & Monitoring Configuration (Phase 3B.8) ────────────────────
+SERVICE_NAME = os.getenv("SERVICE_NAME", "cloud-service")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+LOG_FORMAT = os.getenv("LOG_FORMAT", "json").lower().strip()
+METRICS_ENABLED = os.getenv("METRICS_ENABLED", "true").lower() in ("true", "1", "yes")
+
+
 

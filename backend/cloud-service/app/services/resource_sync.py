@@ -46,8 +46,10 @@ from app.providers.aws.ec2 import EC2Discovery
 from app.providers.aws.s3 import S3Discovery
 from app.providers.aws.vpc import VPCDiscovery
 from app.providers.aws.rds import RDSDiscovery
+from app.core.logging import get_logger, correlation_id_ctx, request_id_ctx
+from app.core.metrics import metrics_registry
 
-logger = logging.getLogger(__name__)
+logger = get_logger("cloudpilot.discovery_engine")
 
 # Timeout threshold after which a RUNNING job is considered a zombie / dead worker (30 minutes)
 JOB_TIMEOUT_MINUTES = 30
@@ -57,6 +59,11 @@ JOB_TIMEOUT_MINUTES = 30
 
 class SyncEngineError(Exception):
     """Base exception for sync engine failures."""
+    pass
+
+
+class LeaseLostError(SyncEngineError):
+    """Raised when a worker attempts to mutate or finalize a job after its lease has been lost or reclaimed."""
     pass
 
 
@@ -123,8 +130,15 @@ class ResourceSyncEngine:
     Core synchronization and database reconciliation engine for CloudPilot.
     """
 
-    def __init__(self, db: Session):
+    def __init__(
+        self,
+        db: Session,
+        worker_id: Optional[str] = None,
+        lease_token: Optional[str] = None
+    ):
         self.db = db
+        self.worker_id = worker_id
+        self.lease_token = lease_token
 
     # ── Job Management ──────────────────────────────────────────────────────
 
@@ -134,6 +148,7 @@ class ResourceSyncEngine:
         workspace_id: uuid.UUID,
         sync_type: Union[SyncType, str] = SyncType.FULL,
         triggered_by_user_id: Optional[int] = None,
+        correlation_id: Optional[str] = None,
     ) -> CloudSyncJob:
         """
         Creates a new CloudSyncJob in PENDING state.
@@ -155,10 +170,13 @@ class ResourceSyncEngine:
                 f"Cloud account {cloud_account_id} not found or inactive in workspace {workspace_id}."
             )
 
+        resolved_corr_id = correlation_id or correlation_id_ctx.get() or request_id_ctx.get() or str(uuid.uuid4())
+
         job = CloudSyncJob(
             cloud_account_id=cloud_account_id,
             workspace_id=workspace_id,
             triggered_by_user_id=triggered_by_user_id,
+            correlation_id=resolved_corr_id,
             status=SyncStatus.PENDING.value,
             sync_type=st_val,
             total_resources=0,
@@ -170,6 +188,7 @@ class ResourceSyncEngine:
             attempts=0,
             max_attempts=WORKER_MAX_ATTEMPTS,
             worker_id=None,
+            lease_token=None,
             heartbeat_at=None,
             next_retry_at=None,
         )
@@ -246,6 +265,20 @@ class ResourceSyncEngine:
 
     def _heartbeat(self, job: CloudSyncJob) -> None:
         """Pushes a heartbeat timestamp update to PostgreSQL for the active running job."""
+        if self.worker_id and self.lease_token:
+            # Fencing check: verify active lease ownership hasn't been lost or reclaimed
+            current_lease = self.db.query(CloudSyncJob.lease_token).filter(
+                CloudSyncJob.id == job.id,
+                CloudSyncJob.worker_id == self.worker_id,
+                CloudSyncJob.status == SyncStatus.RUNNING.value
+            ).scalar()
+            if current_lease != self.lease_token:
+                logger.warning(
+                    f"Fencing violation during heartbeat: worker '{self.worker_id}' lease expired for job {job.id}",
+                    extra={"operation": "lease_lost", "job_id": str(job.id), "worker_id": self.worker_id}
+                )
+                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+
         try:
             job.heartbeat_at = datetime.now(timezone.utc)
             self.db.commit()
@@ -304,6 +337,20 @@ class ResourceSyncEngine:
         # Check for active running jobs and recover zombies
         self._check_active_running_job(job.cloud_account_id, job.id)
 
+        # Fencing validation: verify this worker still holds the lease
+        if self.worker_id and self.lease_token:
+            current_lease = self.db.query(CloudSyncJob.lease_token).filter(
+                CloudSyncJob.id == job.id,
+                CloudSyncJob.worker_id == self.worker_id,
+                CloudSyncJob.status == SyncStatus.RUNNING.value
+            ).scalar()
+            if current_lease != self.lease_token:
+                logger.warning(
+                    f"Fencing violation at execution start: worker '{self.worker_id}' lease expired for job {job.id}.",
+                    extra={"operation": "lease_lost_start", "job_id": str(job.id), "worker_id": self.worker_id}
+                )
+                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+
         # Transition job to RUNNING if not already transitioned (e.g. by worker atomic claim)
         now_utc = datetime.now(timezone.utc)
         if job.status != SyncStatus.RUNNING.value:
@@ -342,6 +389,8 @@ class ResourceSyncEngine:
             session_manager = AWSSessionManager.from_cloud_account(account)
             session_manager.assume_role()
             self._heartbeat(job)
+        except LeaseLostError:
+            raise
         except (AWSSessionError, Exception) as exc:
             sanitized_err = self._sanitize_error(exc)
             logger.error(f"Failed to establish AWS STS session for account {account.id}: {sanitized_err}")
@@ -376,6 +425,9 @@ class ResourceSyncEngine:
             # 3. Process persistence & safe reconciliation for each scope
             return self._finalize_sync(job, account, scope_results, raise_on_recoverable=raise_on_recoverable)
 
+        except LeaseLostError:
+            self.db.rollback()
+            raise
         except Exception as exc:
             self.db.rollback()
             sanitized_err = self._sanitize_error(exc)
@@ -534,6 +586,21 @@ class ResourceSyncEngine:
         Executes atomic bulk upserts and safe scoped reconciliation.
         Calculates aggregate statistics and determines final job state.
         """
+        # Fencing validation before writing resources
+        if self.worker_id and self.lease_token:
+            current_lease = self.db.query(CloudSyncJob.lease_token).filter(
+                CloudSyncJob.id == job.id,
+                CloudSyncJob.worker_id == self.worker_id,
+                CloudSyncJob.status == SyncStatus.RUNNING.value
+            ).scalar()
+            if current_lease != self.lease_token:
+                self.db.rollback()
+                logger.warning(
+                    f"Fencing violation at finalization: worker '{self.worker_id}' lease expired for job {job.id}. Aborting persistence.",
+                    extra={"operation": "lease_lost_finalization", "job_id": str(job.id), "worker_id": self.worker_id}
+                )
+                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+
         total_discovered = 0
         total_inserted = 0
         total_updated = 0
@@ -633,6 +700,52 @@ class ResourceSyncEngine:
 
         self.db.commit()
         self.db.refresh(job)
+
+        # Record operational metrics
+        try:
+            for scope in scope_results:
+                metrics_registry.record_discovery_run(
+                    resource_type=scope.resource_type,
+                    success=scope.success,
+                    duration_seconds=0.0
+                )
+            for svc_name, stats in summary_by_service.items():
+                metrics_registry.record_resource_stats(
+                    resource_type=svc_name,
+                    discovered=stats.get("discovered", 0),
+                    inserted=stats.get("inserted", 0),
+                    updated=stats.get("updated", 0),
+                    deleted=stats.get("deleted", 0),
+                )
+            job_duration = (job.completed_at - job.started_at).total_seconds() if job.started_at and job.completed_at else 0.0
+            queue_wait = (job.started_at - job.created_at).total_seconds() if job.started_at and job.created_at else 0.0
+            metrics_registry.record_job_completion(
+                sync_type=job.sync_type,
+                status=job.status,
+                duration_seconds=job_duration,
+                queue_wait_seconds=queue_wait
+            )
+        except Exception:
+            pass
+
+        logger.info(
+            f"Sync job {job.id} finalized with status '{final_status}': "
+            f"{total_discovered} discovered, {total_inserted} inserted, {total_updated} updated, {total_deleted} deleted.",
+            extra={
+                "operation": "job_finalize",
+                "job_id": str(job.id),
+                "cloud_account_id": str(account.id),
+                "workspace_id": str(account.workspace_id),
+                "status": final_status,
+                "discovered": total_discovered,
+                "inserted": total_inserted,
+                "updated": total_updated,
+                "deleted": total_deleted,
+                "successful_scopes": successful_scopes,
+                "failed_scopes": failed_scopes,
+                "component": "discovery_engine",
+            }
+        )
 
         # Invalidate sync status always, and invalidate resource cache if scopes were updated
         try:
