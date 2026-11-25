@@ -15,9 +15,10 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Tuple, Dict, Any
 
 from sqlalchemy import select, or_, and_, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models.cloud_resource import CloudSyncJob, SyncStatus
+from app.models.cloud_resource import CloudSyncJob, SyncStatus, CloudWorkerHeartbeat
 from app.core.config import (
     WORKER_MAX_ATTEMPTS,
     WORKER_JOB_LEASE_SECONDS,
@@ -114,7 +115,6 @@ class JobQueueService:
                     "cloud_account_id": str(job.cloud_account_id),
                     "workspace_id": str(job.workspace_id),
                     "worker_id": worker_id,
-                    "lease_token": lease_token,
                     "correlation_id": job.correlation_id,
                     "attempt": job.attempts,
                     "component": "job_queue",
@@ -166,7 +166,6 @@ class JobQueueService:
                         "operation": "heartbeat_rejected",
                         "job_id": str(job_id),
                         "worker_id": str(worker_id) if worker_id else None,
-                        "lease_token": str(lease_token) if lease_token else None,
                         "component": "job_queue",
                     }
                 )
@@ -186,17 +185,38 @@ class JobQueueService:
         db: Session,
         job_id: uuid.UUID,
         error_message: str,
-        code: str = "RETRY_SCHEDULED"
+        code: str = "RETRY_SCHEDULED",
+        worker_id: Optional[str] = None,
+        lease_token: Optional[str] = None,
     ) -> Optional[CloudSyncJob]:
         """
         Handles job failure with exponential backoff retry scheduling.
+        Validates worker_id and lease_token to guarantee current ownership before modifying state.
         If attempts < max_attempts: transitions back to PENDING with next_retry_at.
         If attempts >= max_attempts: transitions to terminal FAILED.
         """
         now = datetime.now(timezone.utc)
         try:
-            job = db.query(CloudSyncJob).filter(CloudSyncJob.id == job_id).first()
+            query = db.query(CloudSyncJob).filter(
+                CloudSyncJob.id == job_id,
+                CloudSyncJob.status == SyncStatus.RUNNING.value
+            )
+            if worker_id:
+                query = query.filter(CloudSyncJob.worker_id == worker_id)
+            if lease_token:
+                query = query.filter(CloudSyncJob.lease_token == lease_token)
+
+            job = query.with_for_update().first()
             if not job:
+                logger.warning(
+                    f"Retry scheduling rejected: worker '{worker_id}' does not hold active lease for job {job_id}",
+                    extra={
+                        "operation": "retry_rejected",
+                        "job_id": str(job_id),
+                        "worker_id": str(worker_id) if worker_id else None,
+                        "component": "job_queue",
+                    }
+                )
                 return None
 
             attempts = job.attempts or 1
@@ -377,3 +397,114 @@ class JobQueueService:
             db.rollback()
             logger.exception(f"Error recovering abandoned jobs: {exc}")
             return 0
+
+    # ── Background Worker Heartbeat & Fleet Health (Phase 3B.8.1) ───────────
+
+    @staticmethod
+    def record_worker_heartbeat(
+        db: Session,
+        worker_id: str,
+        hostname: Optional[str] = None,
+        pid: Optional[int] = None,
+        current_job_id: Optional[uuid.UUID] = None,
+        status: str = "active",
+    ) -> None:
+        """
+        Inserts or updates the heartbeat record for a background worker instance in PostgreSQL.
+        """
+        now = datetime.now(timezone.utc)
+        try:
+            stmt = pg_insert(CloudWorkerHeartbeat.__table__).values({
+                "worker_id": worker_id,
+                "status": status,
+                "hostname": hostname,
+                "pid": pid,
+                "current_job_id": current_job_id,
+                "last_heartbeat_at": now,
+                "started_at": now,
+                "updated_at": now,
+            }).on_conflict_do_update(
+                index_elements=["worker_id"],
+                set_={
+                    "status": status,
+                    "hostname": hostname,
+                    "pid": pid,
+                    "current_job_id": current_job_id,
+                    "last_heartbeat_at": now,
+                    "updated_at": now,
+                }
+            )
+            db.execute(stmt)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning(f"Failed to record worker heartbeat for {worker_id}: {exc}")
+
+    @staticmethod
+    def deregister_worker(db: Session, worker_id: str) -> None:
+        """Marks a background worker as stopped upon graceful shutdown."""
+        now = datetime.now(timezone.utc)
+        try:
+            db.query(CloudWorkerHeartbeat).filter(
+                CloudWorkerHeartbeat.worker_id == worker_id
+            ).update({
+                "status": "stopped",
+                "current_job_id": None,
+                "updated_at": now,
+            })
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning(f"Failed to deregister worker {worker_id}: {exc}")
+
+    @staticmethod
+    def get_workers_health(
+        db: Session,
+        stale_threshold_seconds: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        Evaluates worker fleet health using durable PostgreSQL heartbeat records.
+        A worker is deemed healthy if its last_heartbeat_at was within stale_threshold_seconds.
+        """
+        from app.core.config import WORKER_STALE_THRESHOLD_SECONDS
+        threshold = stale_threshold_seconds or WORKER_STALE_THRESHOLD_SECONDS
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=threshold)
+
+        workers = db.query(CloudWorkerHeartbeat).all()
+        active_healthy: List[Dict[str, Any]] = []
+        stale_unhealthy: List[Dict[str, Any]] = []
+
+        for w in workers:
+            is_fresh = bool(w.last_heartbeat_at and w.last_heartbeat_at >= cutoff)
+            is_active_status = w.status in ("active", "idle", "busy")
+            worker_info = {
+                "worker_id": w.worker_id,
+                "status": w.status,
+                "hostname": w.hostname,
+                "pid": w.pid,
+                "current_job_id": str(w.current_job_id) if w.current_job_id else None,
+                "last_heartbeat_at": w.last_heartbeat_at.isoformat() if w.last_heartbeat_at else None,
+                "is_healthy": bool(is_fresh and is_active_status),
+            }
+            if is_active_status and is_fresh:
+                active_healthy.append(worker_info)
+            elif is_active_status and not is_fresh:
+                stale_unhealthy.append(worker_info)
+
+        if not workers or (not active_healthy and stale_unhealthy):
+            overall_status = "unhealthy"
+        elif not active_healthy and not stale_unhealthy:
+            overall_status = "degraded"
+        elif stale_unhealthy:
+            overall_status = "degraded"
+        else:
+            overall_status = "healthy"
+
+        return {
+            "status": overall_status,
+            "service": "cloud-service",
+            "database": "connected",
+            "active_workers_count": len(active_healthy),
+            "stale_workers_count": len(stale_unhealthy),
+            "workers": active_healthy + stale_unhealthy,
+        }

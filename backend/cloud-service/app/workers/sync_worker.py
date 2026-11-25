@@ -19,8 +19,9 @@ import sys
 import threading
 import time
 import uuid
-from typing import Optional
+from typing import Optional, Dict, Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import (
@@ -34,6 +35,7 @@ from app.core.logging import (
     get_logger,
     setup_logging,
     set_correlation_context,
+    reset_correlation_context,
     clear_correlation_context,
 )
 from app.models.cloud_resource import CloudSyncJob, SyncStatus
@@ -175,8 +177,8 @@ class CloudSyncWorker:
         except Exception as hyd_err:
             logger.debug(f"Could not hydrate job metadata for job {job_id}: {hyd_err}")
 
-        # Set execution correlation context
-        set_correlation_context(
+        # Set execution correlation context with exact token tracking
+        ctx_tokens = set_correlation_context(
             correlation_id=correlation_id,
             job_id=str(job_id),
             workspace_id=str(workspace_id) if workspace_id else None,
@@ -187,18 +189,33 @@ class CloudSyncWorker:
         self._start_heartbeat(job_id, lease_token=lease_token)
 
         try:
+            # Heartbeat worker status in database as busy
+            try:
+                JobQueueService.record_worker_heartbeat(
+                    db=db,
+                    worker_id=self.worker_id,
+                    hostname=socket.gethostname(),
+                    pid=os.getpid(),
+                    current_job_id=job_id,
+                    status="busy"
+                )
+            except Exception:
+                pass
+
             logger.info(
                 f"Worker '{self.worker_id}' beginning execution of job {job_id}",
                 extra={
                     "operation": "job_start",
                     "job_id": str(job_id),
-                    "lease_token": lease_token,
                     "worker_id": self.worker_id,
                     "component": "sync_worker",
                 }
             )
             engine = ResourceSyncEngine(db, worker_id=self.worker_id, lease_token=lease_token)
             result_job = engine.execute_sync(job_id=job_id, raise_on_recoverable=True)
+            if result_job:
+                db.refresh(result_job)
+                db.expunge(result_job)
             logger.info(
                 f"Worker '{self.worker_id}' successfully completed job {job_id} "
                 f"with status '{result_job.status}'",
@@ -241,12 +258,18 @@ class CloudSyncWorker:
             try:
                 retry_db = self.session_factory()
                 try:
-                    return JobQueueService.schedule_retry(
+                    retry_job = JobQueueService.schedule_retry(
                         db=retry_db,
                         job_id=job_id,
                         error_message=str(rec_exc),
-                        code="TRANSIENT_AWS_ERROR"
+                        code="TRANSIENT_AWS_ERROR",
+                        worker_id=self.worker_id,
+                        lease_token=lease_token,
                     )
+                    if retry_job:
+                        retry_db.refresh(retry_job)
+                        retry_db.expunge(retry_job)
+                    return retry_job
                 finally:
                     retry_db.close()
             except Exception as retry_err:
@@ -261,11 +284,15 @@ class CloudSyncWorker:
                     engine = ResourceSyncEngine(fail_db, worker_id=self.worker_id, lease_token=lease_token)
                     job_to_fail = fail_db.query(CloudSyncJob).filter(CloudSyncJob.id == job_id).first()
                     if job_to_fail and job_to_fail.status == SyncStatus.RUNNING.value:
-                        return engine._fail_job(
+                        failed_job = engine._fail_job(
                             job_to_fail,
                             f"Worker error: {str(unhandled_exc)}",
                             code="WORKER_EXECUTION_ERROR"
                         )
+                        if failed_job:
+                            fail_db.refresh(failed_job)
+                            fail_db.expunge(failed_job)
+                        return failed_job
                 finally:
                     fail_db.close()
             except Exception as fail_err:
@@ -274,21 +301,43 @@ class CloudSyncWorker:
 
         finally:
             self._stop_heartbeat()
+            try:
+                JobQueueService.record_worker_heartbeat(
+                    db=db,
+                    worker_id=self.worker_id,
+                    hostname=socket.gethostname(),
+                    pid=os.getpid(),
+                    current_job_id=None,
+                    status="idle"
+                )
+            except Exception:
+                pass
             db.close()
-            clear_correlation_context()
+            reset_correlation_context(ctx_tokens)
             with self._current_job_lock:
                 self._current_job_id = None
 
     def run_once(self) -> Optional[CloudSyncJob]:
         """
         Performs one execution cycle:
-        1. Recovers abandoned jobs.
-        2. Claims next eligible pending job.
-        3. Executes the job.
+        1. Emits worker heartbeat to PostgreSQL.
+        2. Recovers abandoned jobs.
+        3. Claims next eligible pending job.
+        4. Executes the job.
         Returns the completed CloudSyncJob or None if no job was claimed.
         """
         db = self.session_factory()
         try:
+            # Heartbeat worker status in database
+            JobQueueService.record_worker_heartbeat(
+                db=db,
+                worker_id=self.worker_id,
+                hostname=socket.gethostname(),
+                pid=os.getpid(),
+                current_job_id=self._current_job_id,
+                status="busy" if self._current_job_id else "idle"
+            )
+
             # 1. Crash recovery: recover dead/abandoned jobs
             recovered = JobQueueService.recover_abandoned_jobs(
                 db=db,
@@ -374,6 +423,38 @@ class CloudSyncWorker:
             time.sleep(0.5)
 
         logger.info(f"Worker '{self.worker_id}' shutdown sequence complete.")
+
+        # Deregister worker record
+        try:
+            db = self.session_factory()
+            try:
+                JobQueueService.deregister_worker(db=db, worker_id=self.worker_id)
+            finally:
+                db.close()
+        except Exception as exc:
+            logger.warning(f"Failed to deregister worker {self.worker_id} on shutdown: {exc}")
+
+    def check_health(self) -> Dict[str, Any]:
+        """Inspects worker health including database connectivity and running state."""
+        db = self.session_factory()
+        try:
+            db.execute(text("SELECT 1;"))
+            db_status = "connected"
+        except Exception:
+            db_status = "disconnected"
+        finally:
+            db.close()
+
+        with self._current_job_lock:
+            current_id = self._current_job_id
+
+        return {
+            "worker_id": self.worker_id,
+            "status": "healthy" if self.is_running and db_status == "connected" else "unhealthy",
+            "is_running": self.is_running,
+            "database": db_status,
+            "current_job_id": str(current_id) if current_id else None,
+        }
 
 
 if __name__ == "__main__":

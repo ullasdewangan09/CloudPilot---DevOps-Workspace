@@ -1,12 +1,13 @@
 """
-CloudPilot — Structured Logging & Operational Observability (Phase 3B.8).
+CloudPilot — Structured Logging & Operational Observability (Phase 3B.8.1).
 
 Responsibilities:
 1. High-performance JSON-formatted structured logging for containerized cloud environments.
-2. Context-variable-driven correlation tracking (request_id, correlation_id, job_id, workspace_id, cloud_account_id, worker_id).
-3. Centralized redaction of sensitive credentials (AWS keys, STS tokens, JWTs, passwords, Fernet keys, external IDs).
-4. Configurable log level and format (json vs text).
-5. Safe exception formatting without leaking sensitive runtime details.
+2. Context-variable-driven correlation tracking with exact Token-based lifecycle management.
+3. Strict allowlist of permitted output fields (ALLOWED_LOG_FIELDS) preventing arbitrary LogRecord.extra leaks.
+4. Centralized redaction of sensitive credentials (AWS keys, STS tokens, JWTs, passwords, Fernet keys, lease tokens, external IDs).
+5. Comprehensive exception chain formatting and redaction across __cause__ and __context__.
+6. Configurable log level and format (json vs text).
 """
 
 import json
@@ -15,9 +16,11 @@ import os
 import re
 import sys
 import traceback
-from contextvars import ContextVar
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from app.core.config import LOG_LEVEL, LOG_FORMAT, SERVICE_NAME, ENVIRONMENT
 
@@ -30,6 +33,17 @@ cloud_account_id_ctx: ContextVar[Optional[str]] = ContextVar("cloud_account_id_c
 worker_id_ctx: ContextVar[Optional[str]] = ContextVar("worker_id_ctx", default=None)
 
 
+@dataclass
+class CorrelationContextTokens:
+    """Encapsulates ContextVar tokens returned during set_correlation_context for exact restoration."""
+    request_id_token: Optional[Token] = None
+    correlation_id_token: Optional[Token] = None
+    job_id_token: Optional[Token] = None
+    workspace_id_token: Optional[Token] = None
+    cloud_account_id_token: Optional[Token] = None
+    worker_id_token: Optional[Token] = None
+
+
 def set_correlation_context(
     request_id: Optional[str] = None,
     correlation_id: Optional[str] = None,
@@ -37,30 +51,117 @@ def set_correlation_context(
     workspace_id: Optional[str] = None,
     cloud_account_id: Optional[str] = None,
     worker_id: Optional[str] = None,
-) -> None:
-    """Sets correlation identifiers in the current async/thread execution context."""
-    if request_id is not None:
-        request_id_ctx.set(request_id)
-    if correlation_id is not None:
-        correlation_id_ctx.set(correlation_id)
-    if job_id is not None:
-        job_id_ctx.set(str(job_id))
-    if workspace_id is not None:
-        workspace_id_ctx.set(str(workspace_id))
-    if cloud_account_id is not None:
-        cloud_account_id_ctx.set(str(cloud_account_id))
-    if worker_id is not None:
-        worker_id_ctx.set(str(worker_id))
+) -> CorrelationContextTokens:
+    """Sets correlation identifiers in the current async/thread execution context and returns reset tokens."""
+    return CorrelationContextTokens(
+        request_id_token=request_id_ctx.set(request_id) if request_id is not None else None,
+        correlation_id_token=correlation_id_ctx.set(correlation_id) if correlation_id is not None else None,
+        job_id_token=job_id_ctx.set(str(job_id)) if job_id is not None else None,
+        workspace_id_token=workspace_id_ctx.set(str(workspace_id)) if workspace_id is not None else None,
+        cloud_account_id_token=cloud_account_id_ctx.set(str(cloud_account_id)) if cloud_account_id is not None else None,
+        worker_id_token=worker_id_ctx.set(str(worker_id)) if worker_id is not None else None,
+    )
+
+
+def reset_correlation_context(tokens: Optional[CorrelationContextTokens]) -> None:
+    """Resets correlation context variables back to their exact prior values using the stored tokens."""
+    if not tokens:
+        return
+    if tokens.request_id_token is not None:
+        request_id_ctx.reset(tokens.request_id_token)
+    if tokens.correlation_id_token is not None:
+        correlation_id_ctx.reset(tokens.correlation_id_token)
+    if tokens.job_id_token is not None:
+        job_id_ctx.reset(tokens.job_id_token)
+    if tokens.workspace_id_token is not None:
+        workspace_id_ctx.reset(tokens.workspace_id_token)
+    if tokens.cloud_account_id_token is not None:
+        cloud_account_id_ctx.reset(tokens.cloud_account_id_token)
+    if tokens.worker_id_token is not None:
+        worker_id_ctx.reset(tokens.worker_id_token)
 
 
 def clear_correlation_context() -> None:
-    """Resets all correlation context variables in the current execution context."""
+    """Resets all correlation context variables in the current execution context to None."""
     request_id_ctx.set(None)
     correlation_id_ctx.set(None)
     job_id_ctx.set(None)
     workspace_id_ctx.set(None)
     cloud_account_id_ctx.set(None)
     worker_id_ctx.set(None)
+
+
+@contextmanager
+def correlation_scope(
+    request_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+    cloud_account_id: Optional[str] = None,
+    worker_id: Optional[str] = None,
+):
+    """Context manager setting correlation context for a block and cleanly resetting it upon exit."""
+    tokens = set_correlation_context(
+        request_id=request_id,
+        correlation_id=correlation_id,
+        job_id=job_id,
+        workspace_id=workspace_id,
+        cloud_account_id=cloud_account_id,
+        worker_id=worker_id,
+    )
+    try:
+        yield
+    finally:
+        reset_correlation_context(tokens)
+
+
+# ── Allowed Output Fields & Sensitive Blocklist ─────────────────────────────
+ALLOWED_LOG_FIELDS: Set[str] = {
+    "timestamp",
+    "level",
+    "service",
+    "environment",
+    "logger",
+    "message",
+    "component",
+    "request_id",
+    "correlation_id",
+    "job_id",
+    "workspace_id",
+    "cloud_account_id",
+    "worker_id",
+    "operation",
+    "resource_type",
+    "duration_ms",
+    "error_code",
+    "status_code",
+    "attempt",
+    "total_resources",
+    "status",
+    "synced",
+    "stale",
+    "failed",
+    "count",
+    "exception",
+}
+
+SENSITIVE_FIELD_BLOCKLIST: Set[str] = {
+    "lease_token",
+    "token",
+    "credentials",
+    "secret",
+    "secret_key",
+    "aws_secret_access_key",
+    "session_token",
+    "aws_session_token",
+    "authorization",
+    "password",
+    "external_id",
+    "encryption_key",
+    "fernet_key",
+    "provider_response",
+    "raw_response",
+}
 
 
 # ── Sensitive Value Redaction ────────────────────────────────────────────────
@@ -74,6 +175,8 @@ REDACTION_PATTERNS = [
     # Bearer / JWT Tokens
     (re.compile(r"(?i)bearer\s+[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.[A-Za-z0-9-_.+/=]+"), "Bearer [REDACTED_JWT]"),
     (re.compile(r"(?i)jwt[\s:=]+['\"]?[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.[A-Za-z0-9-_.+/=]+['\"]?"), "jwt=[REDACTED_JWT]"),
+    # Lease Tokens & Internal tokens
+    (re.compile(r"(?i)(lease_token)[\s:=]+['\"]?([A-Za-z0-9-_]+)['\"]?"), r"\1=[REDACTED]"),
     # Passwords & DB connection secrets
     (re.compile(r"(?i)(password|passwd|pwd)[\s:=]+['\"]?([^\s'\"]+)['\"]?"), r"\1=[REDACTED]"),
     (re.compile(r"(postgres(?:ql)?://[^:]+:)([^@]+)(@)"), r"\1***:***\3"),
@@ -95,7 +198,10 @@ def redact_sensitive_data(text: str) -> str:
 # ── Structured Formatters ───────────────────────────────────────────────────
 
 class JSONLogFormatter(logging.Formatter):
-    """Formats log records as single-line JSON objects with correlation attributes."""
+    """
+    Formats log records as single-line JSON objects with correlation attributes.
+    Enforces strict ALLOWED_LOG_FIELDS allowlist and blocks sensitive fields.
+    """
 
     def format(self, record: logging.LogRecord) -> str:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -130,36 +236,37 @@ class JSONLogFormatter(logging.Formatter):
 
         # Correlation Context
         req_id = getattr(record, "request_id", None) or request_id_ctx.get()
-        if req_id:
+        if req_id and "request_id" in ALLOWED_LOG_FIELDS:
             log_entry["request_id"] = req_id
 
         corr_id = getattr(record, "correlation_id", None) or correlation_id_ctx.get() or req_id
-        if corr_id:
+        if corr_id and "correlation_id" in ALLOWED_LOG_FIELDS:
             log_entry["correlation_id"] = corr_id
 
         jid = getattr(record, "job_id", None) or job_id_ctx.get()
-        if jid:
+        if jid and "job_id" in ALLOWED_LOG_FIELDS:
             log_entry["job_id"] = str(jid)
 
         wid = getattr(record, "workspace_id", None) or workspace_id_ctx.get()
-        if wid:
+        if wid and "workspace_id" in ALLOWED_LOG_FIELDS:
             log_entry["workspace_id"] = str(wid)
 
         aid = getattr(record, "cloud_account_id", None) or cloud_account_id_ctx.get()
-        if aid:
+        if aid and "cloud_account_id" in ALLOWED_LOG_FIELDS:
             log_entry["cloud_account_id"] = str(aid)
 
         worker_id = getattr(record, "worker_id", None) or worker_id_ctx.get()
-        if worker_id:
+        if worker_id and "worker_id" in ALLOWED_LOG_FIELDS:
             log_entry["worker_id"] = str(worker_id)
 
-        # Operational attributes
-        for attr in ("operation", "resource_type", "duration_ms", "error_code", "status_code", "attempt"):
-            val = getattr(record, attr, None)
-            if val is not None:
-                log_entry[attr] = val
+        # Operational attributes (strictly allowlisted, sensitive blocklisted)
+        for attr in ("operation", "resource_type", "duration_ms", "error_code", "status_code", "attempt", "total_resources", "status", "synced", "stale", "failed", "count"):
+            if attr in ALLOWED_LOG_FIELDS and attr not in SENSITIVE_FIELD_BLOCKLIST:
+                val = getattr(record, attr, None)
+                if val is not None:
+                    log_entry[attr] = val
 
-        # Exception formatting
+        # Exception formatting (handles chained exceptions __cause__ and __context__)
         if record.exc_info:
             exc_type, exc_val, exc_tb = record.exc_info
             formatted_tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
@@ -169,7 +276,13 @@ class JSONLogFormatter(logging.Formatter):
                 "stacktrace": redact_sensitive_data(formatted_tb),
             }
 
-        return json.dumps(log_entry, default=str)
+        # Filter strictly by ALLOWED_LOG_FIELDS and ensure no blocklisted key escapes
+        sanitized_entry = {
+            k: v for k, v in log_entry.items()
+            if k in ALLOWED_LOG_FIELDS and k not in SENSITIVE_FIELD_BLOCKLIST
+        }
+
+        return json.dumps(sanitized_entry, default=str)
 
 
 class TextLogFormatter(logging.Formatter):

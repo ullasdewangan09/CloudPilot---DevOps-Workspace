@@ -232,7 +232,7 @@ docker compose stop cloud-sync-worker
 pytest backend/cloud-service/tests/test_sync_worker.py -v
 
 -------------------------------------------------------------------------------
-11. OBSERVABILITY, METRICS & OPERATIONAL HEALTH (PHASE 3B.8)
+11. OBSERVABILITY, METRICS & OPERATIONAL HEALTH (PHASE 3B.8 & 3B.8.1)
 -------------------------------------------------------------------------------
 # Prometheus Metrics Exposition Endpoint:
 curl http://localhost:8001/metrics
@@ -240,8 +240,11 @@ curl http://localhost:8001/metrics
 # Liveness Probe (process responsiveness):
 curl http://localhost:8001/health/live
 
-# Readiness Probe (PostgreSQL connectivity & degraded Redis status):
+# Readiness Probe (PostgreSQL connectivity & degraded Redis status - zero raw error leakage):
 curl http://localhost:8001/health/ready
+
+# Worker Fleet Health Endpoint (PostgreSQL durable heartbeat evaluation):
+curl http://localhost:8001/health/workers
 
 # Backward-Compatible Overall Health Check:
 curl http://localhost:8001/health
@@ -258,6 +261,8 @@ curl -X POST http://localhost:8001/api/v1/cloud/accounts/<account-id>/sync \
 # Set LOG_FORMAT=json for single-line JSON logs with correlation context (default).
 # Set LOG_FORMAT=text for human-readable colorized terminal logs.
 # Set LOG_LEVEL=DEBUG | INFO | WARNING | ERROR.
+# Permitted log attributes are strictly restricted to ALLOWED_LOG_FIELDS.
+# Sensitive tokens, credentials, and passwords are automatically scrubbed.
 
 -------------------------------------------------------------------------------
 12. INTERACTIVE PORTALS & DOCUMENTATION URLS
@@ -279,6 +284,9 @@ http://localhost:8001/health/live
 
 # Cloud Service Readiness Probe:
 http://localhost:8001/health/ready
+
+# Cloud Service Worker Fleet Health Probe:
+http://localhost:8001/health/workers
 
 # Cloud Service Prometheus Metrics:
 http://localhost:8001/metrics

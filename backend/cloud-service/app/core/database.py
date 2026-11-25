@@ -189,3 +189,25 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_cloud_sync_jobs_lease_token
             ON cloud_sync_jobs (lease_token);
         """))
+
+        # 4. cloud_worker_heartbeats table (Phase 3B.8.1)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS cloud_worker_heartbeats (
+                worker_id VARCHAR(100) PRIMARY KEY,
+                status VARCHAR(50) NOT NULL DEFAULT 'active',
+                hostname VARCHAR(255),
+                pid INTEGER,
+                current_job_id UUID,
+                last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_worker_heartbeats_status
+            ON cloud_worker_heartbeats (status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_worker_heartbeats_last_heartbeat
+            ON cloud_worker_heartbeats (last_heartbeat_at);
+        """))

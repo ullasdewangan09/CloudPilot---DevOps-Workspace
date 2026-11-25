@@ -64,6 +64,7 @@ WORKER_INITIAL_RETRY_DELAY_SECONDS = int(os.getenv("WORKER_INITIAL_RETRY_DELAY_S
 WORKER_MAX_RETRY_DELAY_SECONDS = int(os.getenv("WORKER_MAX_RETRY_DELAY_SECONDS", 300))  # Max 5 min backoff
 WORKER_BACKOFF_FACTOR = float(os.getenv("WORKER_BACKOFF_FACTOR", 2.0))
 WORKER_GRACEFUL_SHUTDOWN_TIMEOUT = float(os.getenv("WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", 30.0))
+WORKER_STALE_THRESHOLD_SECONDS = int(os.getenv("WORKER_STALE_THRESHOLD_SECONDS", 120))  # Threshold for stale worker health
 SYNC_EXECUTION_MODE = os.getenv("SYNC_EXECUTION_MODE", "worker").lower().strip()
 
 # ── Observability & Monitoring Configuration (Phase 3B.8) ────────────────────

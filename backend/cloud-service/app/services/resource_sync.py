@@ -13,6 +13,7 @@ Responsibilities:
 9. Strictly excludes temporary credentials, session tokens, or sensitive secrets from logs, DB, and errors.
 """
 
+import json
 import logging
 import uuid
 import time
@@ -263,21 +264,31 @@ class ResourceSyncEngine:
 
         return recovered_count
 
+    def _verify_lease_ownership(self, job_id: uuid.UUID) -> None:
+        """
+        Verifies that this worker holds the active lease token and the job is running.
+        Raises LeaseLostError if the lease token was modified, expired, or reclaimed.
+        """
+        if not (self.worker_id and self.lease_token):
+            return
+
+        current_lease = self.db.query(CloudSyncJob.lease_token).filter(
+            CloudSyncJob.id == job_id,
+            CloudSyncJob.worker_id == self.worker_id,
+            CloudSyncJob.status == SyncStatus.RUNNING.value
+        ).scalar()
+
+        if current_lease != self.lease_token:
+            logger.warning(
+                f"Fencing violation: worker '{self.worker_id}' lost lease token for job {job_id}",
+                extra={"operation": "lease_lost", "job_id": str(job_id), "worker_id": self.worker_id}
+            )
+            raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job_id}")
+
     def _heartbeat(self, job: CloudSyncJob) -> None:
         """Pushes a heartbeat timestamp update to PostgreSQL for the active running job."""
         if self.worker_id and self.lease_token:
-            # Fencing check: verify active lease ownership hasn't been lost or reclaimed
-            current_lease = self.db.query(CloudSyncJob.lease_token).filter(
-                CloudSyncJob.id == job.id,
-                CloudSyncJob.worker_id == self.worker_id,
-                CloudSyncJob.status == SyncStatus.RUNNING.value
-            ).scalar()
-            if current_lease != self.lease_token:
-                logger.warning(
-                    f"Fencing violation during heartbeat: worker '{self.worker_id}' lease expired for job {job.id}",
-                    extra={"operation": "lease_lost", "job_id": str(job.id), "worker_id": self.worker_id}
-                )
-                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+            self._verify_lease_ownership(job.id)
 
         try:
             job.heartbeat_at = datetime.now(timezone.utc)
@@ -339,17 +350,7 @@ class ResourceSyncEngine:
 
         # Fencing validation: verify this worker still holds the lease
         if self.worker_id and self.lease_token:
-            current_lease = self.db.query(CloudSyncJob.lease_token).filter(
-                CloudSyncJob.id == job.id,
-                CloudSyncJob.worker_id == self.worker_id,
-                CloudSyncJob.status == SyncStatus.RUNNING.value
-            ).scalar()
-            if current_lease != self.lease_token:
-                logger.warning(
-                    f"Fencing violation at execution start: worker '{self.worker_id}' lease expired for job {job.id}.",
-                    extra={"operation": "lease_lost_start", "job_id": str(job.id), "worker_id": self.worker_id}
-                )
-                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+            self._verify_lease_ownership(job.id)
 
         # Transition job to RUNNING if not already transitioned (e.g. by worker atomic claim)
         now_utc = datetime.now(timezone.utc)
@@ -588,18 +589,7 @@ class ResourceSyncEngine:
         """
         # Fencing validation before writing resources
         if self.worker_id and self.lease_token:
-            current_lease = self.db.query(CloudSyncJob.lease_token).filter(
-                CloudSyncJob.id == job.id,
-                CloudSyncJob.worker_id == self.worker_id,
-                CloudSyncJob.status == SyncStatus.RUNNING.value
-            ).scalar()
-            if current_lease != self.lease_token:
-                self.db.rollback()
-                logger.warning(
-                    f"Fencing violation at finalization: worker '{self.worker_id}' lease expired for job {job.id}. Aborting persistence.",
-                    extra={"operation": "lease_lost_finalization", "job_id": str(job.id), "worker_id": self.worker_id}
-                )
-                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+            self._verify_lease_ownership(job.id)
 
         total_discovered = 0
         total_inserted = 0
@@ -638,6 +628,10 @@ class ResourceSyncEngine:
             total_discovered += scope_discovered
             summary_by_service[svc]["discovered"] += scope_discovered
 
+            # Fencing check before persisting discovered resources
+            if self.worker_id and self.lease_token:
+                self._verify_lease_ownership(job.id)
+
             # 1. Bulk Upsert discovered resources
             inserted_count, updated_count = self._bulk_upsert_resources(
                 account=account,
@@ -649,6 +643,10 @@ class ResourceSyncEngine:
             total_updated += updated_count
             summary_by_service[svc]["inserted"] += inserted_count
             summary_by_service[svc]["updated"] += updated_count
+
+            # Fencing check before reconciling stale resources
+            if self.worker_id and self.lease_token:
+                self._verify_lease_ownership(job.id)
 
             # 2. Safe Stale-Resource Reconciliation within this completed scope
             deleted_count = self._reconcile_stale_resources(
@@ -679,16 +677,7 @@ class ResourceSyncEngine:
                 raise RecoverableSyncError(err_text)
             final_status = SyncStatus.FAILED.value
 
-        # Update Job Record
-        job.status = final_status
-        job.total_resources = active_resource_count
-        job.discovered_resources = total_discovered
-        job.updated_resources = total_updated
-        job.deleted_resources = total_deleted
-        job.completed_at = datetime.now(timezone.utc)
-        job.heartbeat_at = None
-        job.errors = job_errors
-        job.summary = {
+        summary_data = {
             "inserted": total_inserted,
             "updated": total_updated,
             "deleted": total_deleted,
@@ -698,8 +687,60 @@ class ResourceSyncEngine:
             "by_service": summary_by_service
         }
 
-        self.db.commit()
-        self.db.refresh(job)
+        # Update Job Record with atomic fencing verification
+        if self.worker_id and self.lease_token:
+            stmt = text("""
+                UPDATE cloud_sync_jobs
+                SET status = :status,
+                    total_resources = :total_resources,
+                    discovered_resources = :discovered_resources,
+                    updated_resources = :updated_resources,
+                    deleted_resources = :deleted_resources,
+                    completed_at = :completed_at,
+                    heartbeat_at = NULL,
+                    errors = :errors,
+                    summary = :summary,
+                    updated_at = :updated_at
+                WHERE id = :job_id
+                  AND worker_id = :worker_id
+                  AND lease_token = :lease_token
+                  AND status = 'running'
+            """)
+            res = self.db.execute(stmt, {
+                "status": final_status,
+                "total_resources": active_resource_count,
+                "discovered_resources": total_discovered,
+                "updated_resources": total_updated,
+                "deleted_resources": total_deleted,
+                "completed_at": datetime.now(timezone.utc),
+                "errors": json.dumps(job_errors),
+                "summary": json.dumps(summary_data),
+                "updated_at": datetime.now(timezone.utc),
+                "job_id": job.id,
+                "worker_id": self.worker_id,
+                "lease_token": self.lease_token,
+            })
+            if res.rowcount == 0:
+                self.db.rollback()
+                logger.warning(
+                    f"Fencing violation during finalization update: worker '{self.worker_id}' lease expired for job {job.id}.",
+                    extra={"operation": "lease_lost_update", "job_id": str(job.id), "worker_id": self.worker_id}
+                )
+                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+            self.db.commit()
+            self.db.refresh(job)
+        else:
+            job.status = final_status
+            job.total_resources = active_resource_count
+            job.discovered_resources = total_discovered
+            job.updated_resources = total_updated
+            job.deleted_resources = total_deleted
+            job.completed_at = datetime.now(timezone.utc)
+            job.heartbeat_at = None
+            job.errors = job_errors
+            job.summary = summary_data
+            self.db.commit()
+            self.db.refresh(job)
 
         # Record operational metrics
         try:
@@ -878,18 +919,51 @@ class ResourceSyncEngine:
         error_message: str,
         code: str = "SYNC_FAILED"
     ) -> CloudSyncJob:
-        """Marks a job as FAILED and records sanitized error details."""
-        job.status = SyncStatus.FAILED.value
-        job.completed_at = datetime.now(timezone.utc)
-        job.heartbeat_at = None
-        job.errors = list(job.errors or []) + [{
+        """Marks a job as FAILED and records sanitized error details with lease fencing."""
+        now_utc = datetime.now(timezone.utc)
+        new_error = {
             "service": "orchestrator",
             "error": error_message,
             "code": code,
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }]
-        self.db.commit()
-        self.db.refresh(job)
+            "timestamp": now_utc.isoformat()
+        }
+        existing_errors = list(job.errors or [])
+        existing_errors.append(new_error)
+
+        if self.worker_id and self.lease_token:
+            stmt = text("""
+                UPDATE cloud_sync_jobs
+                SET status = :status,
+                    completed_at = :completed_at,
+                    heartbeat_at = NULL,
+                    errors = :errors,
+                    updated_at = :updated_at
+                WHERE id = :job_id
+                  AND worker_id = :worker_id
+                  AND lease_token = :lease_token
+                  AND status = 'running'
+            """)
+            res = self.db.execute(stmt, {
+                "status": SyncStatus.FAILED.value,
+                "completed_at": now_utc,
+                "errors": json.dumps(existing_errors),
+                "updated_at": now_utc,
+                "job_id": job.id,
+                "worker_id": self.worker_id,
+                "lease_token": self.lease_token,
+            })
+            if res.rowcount == 0:
+                self.db.rollback()
+                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token for job {job.id} during failure transition")
+            self.db.commit()
+            self.db.refresh(job)
+        else:
+            job.status = SyncStatus.FAILED.value
+            job.completed_at = now_utc
+            job.heartbeat_at = None
+            job.errors = existing_errors
+            self.db.commit()
+            self.db.refresh(job)
 
         # Invalidate sync status cache so clients immediately see the FAILED job
         try:

@@ -375,3 +375,57 @@ class CloudSyncJob(Base):
     # Relationship to parent CloudAccount
     account = relationship("CloudAccount", back_populates="sync_jobs")
 
+
+class CloudWorkerHeartbeat(Base):
+    """
+    Authoritative record of background synchronization worker instances and their
+    liveness/heartbeat freshness in PostgreSQL (Phase 3B.8.1).
+    """
+    __tablename__ = "cloud_worker_heartbeats"
+
+    worker_id = Column(
+        String(100),
+        primary_key=True,
+        index=True
+    )
+
+    status = Column(
+        String(50),
+        nullable=False,
+        default="active"  # "active", "idle", "busy", "stopping", "stopped"
+    )
+
+    hostname = Column(
+        String(255),
+        nullable=True
+    )
+
+    pid = Column(
+        Integer,
+        nullable=True
+    )
+
+    current_job_id = Column(
+        UUID(as_uuid=True),
+        nullable=True
+    )
+
+    last_heartbeat_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    started_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now()
+    )
+

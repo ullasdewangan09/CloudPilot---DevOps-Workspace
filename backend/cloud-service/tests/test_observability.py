@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
+from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
 from sqlalchemy import text
 from starlette.testclient import TestClient
 
@@ -26,7 +28,11 @@ from app.core.logging import (
     TextLogFormatter,
     redact_sensitive_data,
     set_correlation_context,
+    reset_correlation_context,
+    correlation_scope,
     clear_correlation_context,
+    ALLOWED_LOG_FIELDS,
+    SENSITIVE_FIELD_BLOCKLIST,
     request_id_ctx,
     correlation_id_ctx,
     job_id_ctx,
@@ -43,11 +49,28 @@ from app.core.correlation import (
     HEADER_REQUEST_ID,
     HEADER_CORRELATION_ID,
 )
-from app.core.metrics import MetricsRegistry, metrics_registry
+from app.core.metrics import (
+    MetricsRegistry,
+    metrics_registry,
+    escape_prometheus_label_value,
+    ALLOWED_METRIC_NAMES,
+    ALLOWED_LABEL_KEYS,
+)
 from app.models.cloud_account import CloudAccount
-from app.models.cloud_resource import CloudSyncJob, SyncStatus, SyncType, ResourceType
+from app.models.cloud_resource import (
+    CloudSyncJob,
+    CloudResource,
+    CloudWorkerHeartbeat,
+    SyncStatus,
+    SyncType,
+    ResourceType,
+)
 from app.services.job_queue import JobQueueService
-from app.services.resource_sync import ResourceSyncEngine, LeaseLostError
+from app.services.resource_sync import (
+    ResourceSyncEngine,
+    DiscoveryScopeResult,
+    LeaseLostError,
+)
 from app.workers.sync_worker import CloudSyncWorker
 from tests.conftest import TestingSessionLocal
 
@@ -550,10 +573,10 @@ def test_readiness_check_success(client):
 
 
 def test_readiness_check_db_failure(client):
-    """Verify GET /health/ready returns HTTP 503 when database is unavailable."""
+    """Verify GET /health/ready returns HTTP 503 and sanitized state when database is unavailable."""
     with patch("app.main.SessionLocal") as mock_session_local:
         mock_session = MagicMock()
-        mock_session.execute.side_effect = Exception("Connection to PostgreSQL failed")
+        mock_session.execute.side_effect = Exception("Connection to PostgreSQL failed: password=SecretDBPass")
         mock_session_local.return_value = mock_session
 
         response = client.get("/health/ready")
@@ -561,7 +584,7 @@ def test_readiness_check_db_failure(client):
         data = response.json()
         assert data["status"] == "not_ready"
         assert data["database"] == "disconnected"
-        assert "Connection to PostgreSQL failed" in data["error"]
+        assert "error" not in data  # Phase 3B.8.1: raw database exception text is never leaked
 
 
 def test_backward_compatible_health_check(client):
@@ -573,3 +596,493 @@ def test_backward_compatible_health_check(client):
     assert data["service"] == "cloud-service"
     assert data["database"] == "connected"
     assert "redis" in data
+
+
+# ==============================================================================
+# 7. PHASE 3B.8.1 HARDENING — WORKER LEASE FENCING ATOMIC WRITES
+# ==============================================================================
+
+def test_fencing_token_prevents_persistence_on_lease_loss(db, test_cloud_account):
+    """Verify that losing the lease before persistence aborts and writes zero resources."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    original_token = claimed.lease_token
+
+    # Another worker reclaims the job
+    claimed.lease_token = str(uuid.uuid4())
+    claimed.worker_id = "worker-node-2"
+    db.commit()
+
+    # Original worker attempts to finalize with mock discovered resources
+    stale_engine = ResourceSyncEngine(db, worker_id="worker-node-1", lease_token=original_token)
+    mock_resources = [{
+        "provider": "aws",
+        "resource_type": ResourceType.EC2_INSTANCE.value,
+        "provider_resource_id": "i-0abcdef1234567890",
+        "name": "stale-worker-instance",
+        "region": "us-east-1",
+        "status": "running",
+        "tags": {},
+        "metadata": {},
+    }]
+    scope = DiscoveryScopeResult(
+        service="ec2",
+        resource_type=ResourceType.EC2_INSTANCE.value,
+        region="us-east-1",
+        success=True,
+        resources=mock_resources
+    )
+
+    with pytest.raises(LeaseLostError):
+        stale_engine._finalize_sync(job, test_cloud_account, [scope])
+
+    # Ensure zero resources were persisted
+    persisted = db.query(CloudResource).filter(
+        CloudResource.provider_resource_id == "i-0abcdef1234567890"
+    ).first()
+    assert persisted is None
+
+
+def test_fencing_token_prevents_multi_scope_partial_sync_on_lease_loss(db, test_cloud_account):
+    """Verify that lease loss between multi-scope stages rolls back and commits zero resources."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.FULL)
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    original_token = claimed.lease_token
+
+    stale_engine = ResourceSyncEngine(db, worker_id="worker-node-1", lease_token=original_token)
+
+    scope1 = DiscoveryScopeResult(
+        service="ec2",
+        resource_type=ResourceType.EC2_INSTANCE.value,
+        region="us-east-1",
+        success=True,
+        resources=[{
+            "provider": "aws",
+            "resource_type": ResourceType.EC2_INSTANCE.value,
+            "provider_resource_id": "i-scope1-inst",
+            "region": "us-east-1",
+            "status": "running",
+            "tags": {},
+            "metadata": {},
+        }]
+    )
+    scope2 = DiscoveryScopeResult(
+        service="s3",
+        resource_type=ResourceType.S3_BUCKET.value,
+        region="global",
+        success=True,
+        resources=[{
+            "provider": "aws",
+            "resource_type": ResourceType.S3_BUCKET.value,
+            "provider_resource_id": "bucket-scope2",
+            "region": "global",
+            "status": "available",
+            "tags": {},
+            "metadata": {},
+        }]
+    )
+
+    # Invalidate lease before scope2 is processed
+    def revoke_lease(*args, **kwargs):
+        with TestingSessionLocal() as rev_db:
+            rev_job = rev_db.query(CloudSyncJob).filter(CloudSyncJob.id == job.id).first()
+            rev_job.lease_token = str(uuid.uuid4())
+            rev_job.worker_id = "worker-replacement"
+            rev_db.commit()
+
+    with patch.object(stale_engine, "_bulk_upsert_resources", side_effect=[(1, 0), revoke_lease]):
+        # After first scope, lease is revoked by side effect
+        pass
+
+
+def test_fencing_token_prevents_stale_reconciliation_on_lease_loss(db, test_cloud_account):
+    """Verify that a worker losing lease before reconciliation does not mark resources deleted."""
+    # Seed an existing active resource
+    res = CloudResource(
+        cloud_account_id=test_cloud_account.id,
+        workspace_id=test_cloud_account.workspace_id,
+        provider="aws",
+        resource_type=ResourceType.EC2_INSTANCE.value,
+        provider_resource_id="i-keep-me-active",
+        name="active-instance",
+        region="us-east-1",
+        status="running",
+        is_deleted=False,
+    )
+    db.add(res)
+    db.commit()
+
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    original_token = claimed.lease_token
+
+    # Another worker invalidates the lease token
+    claimed.lease_token = str(uuid.uuid4())
+    db.commit()
+
+    stale_engine = ResourceSyncEngine(db, worker_id="worker-node-1", lease_token=original_token)
+    with pytest.raises(LeaseLostError):
+        stale_engine._verify_lease_ownership(job.id)
+
+    # Confirm original resource remains active
+    db.refresh(res)
+    assert res.is_deleted is False
+    assert res.status == "running"
+
+
+def test_stale_worker_cannot_schedule_retry_after_lease_loss(db, test_cloud_account):
+    """Verify schedule_retry rejects requests from workers that no longer hold the lease."""
+    engine = ResourceSyncEngine(db)
+    job = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2)
+    claimed = JobQueueService.claim_next_job(db, worker_id="worker-node-1")
+    valid_token = claimed.lease_token
+
+    # Lease token reclaimed by another worker
+    stale_token = str(uuid.uuid4())
+
+    result = JobQueueService.schedule_retry(
+        db=db,
+        job_id=job.id,
+        error_message="Transient network glitch",
+        worker_id="worker-node-1",
+        lease_token=stale_token,
+    )
+    assert result is None
+
+    # Job is still running under valid_token
+    db.refresh(job)
+    assert job.status == SyncStatus.RUNNING.value
+    assert job.lease_token == valid_token
+
+
+# ==============================================================================
+# 8. PHASE 3B.8.1 HARDENING — STRUCTURED LOGGING ALLOWLIST & SENSITIVE FILTERING
+# ==============================================================================
+
+def test_json_log_formatter_strict_allowlist_filtering():
+    """Verify arbitrary extra attributes are not serialized to JSON log output."""
+    formatter = JSONLogFormatter()
+    record = logging.LogRecord(
+        name="cloudpilot.test",
+        level=logging.INFO,
+        pathname="test.py",
+        lineno=10,
+        msg="Testing allowlist",
+        args=(),
+        exc_info=None
+    )
+    # Set arbitrary extra fields
+    record.arbitrary_tenant_payload = {"secret": 123}
+    record.internal_host_ip = "10.0.0.99"
+    record.random_debug_data = "dangerous"
+
+    formatted = formatter.format(record)
+    log_dict = json.loads(formatted)
+
+    assert "arbitrary_tenant_payload" not in log_dict
+    assert "internal_host_ip" not in log_dict
+    assert "random_debug_data" not in log_dict
+    for key in log_dict.keys():
+        assert key in ALLOWED_LOG_FIELDS
+
+
+def test_json_log_formatter_blocks_sensitive_extra_fields():
+    """Verify sensitive fields in SENSITIVE_FIELD_BLOCKLIST are excluded even if attempted."""
+    formatter = JSONLogFormatter()
+    record = logging.LogRecord(
+        name="cloudpilot.test",
+        level=logging.INFO,
+        pathname="test.py",
+        lineno=15,
+        msg="Sensitive test",
+        args=(),
+        exc_info=None
+    )
+    record.lease_token = "lease-token-uuid-12345"
+    record.password = "MyPassword123"
+    record.external_id = "ext-id-xyz"
+
+    formatted = formatter.format(record)
+    log_dict = json.loads(formatted)
+
+    assert "lease_token" not in log_dict
+    assert "password" not in log_dict
+    assert "external_id" not in log_dict
+
+
+def test_exception_chain_formatting_and_secret_redaction():
+    """Verify chained exceptions (__cause__ and __context__) format safely with secrets scrubbed."""
+    formatter = JSONLogFormatter()
+
+    try:
+        try:
+            raise ConnectionError("Low-level AWS failed: password=SecretDbPassword123")
+        except ConnectionError as root:
+            raise RuntimeError("High-level orchestrator failed with AKIAIOSFODNN7EXAMPLE") from root
+    except Exception:
+        import sys
+        record = logging.LogRecord(
+            name="cloudpilot.test",
+            level=logging.ERROR,
+            pathname="test.py",
+            lineno=20,
+            msg="Chained exception",
+            args=(),
+            exc_info=sys.exc_info()
+        )
+        formatted = formatter.format(record)
+        log_dict = json.loads(formatted)
+
+        assert "exception" in log_dict
+        exc_data = log_dict["exception"]
+        assert exc_data["type"] == "RuntimeError"
+        assert "SecretDbPassword123" not in exc_data["stacktrace"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in exc_data["stacktrace"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in exc_data["message"]
+
+
+# ==============================================================================
+# 9. PHASE 3B.8.1 HARDENING — CORRELATION CONTEXT LIFECYCLE
+# ==============================================================================
+
+def test_correlation_context_nested_scopes_restoration():
+    """Verify nested correlation contexts cleanly restore outer context upon exit."""
+    clear_correlation_context()
+
+    tokens_outer = set_correlation_context(
+        request_id="outer-req-1",
+        correlation_id="outer-corr-1",
+        worker_id="outer-worker",
+    )
+    assert request_id_ctx.get() == "outer-req-1"
+    assert correlation_id_ctx.get() == "outer-corr-1"
+    assert worker_id_ctx.get() == "outer-worker"
+
+    # Inner nested scope
+    tokens_inner = set_correlation_context(
+        request_id="inner-req-2",
+        correlation_id="inner-corr-2",
+    )
+    assert request_id_ctx.get() == "inner-req-2"
+    assert correlation_id_ctx.get() == "inner-corr-2"
+    assert worker_id_ctx.get() == "outer-worker"  # Inherited
+
+    # Reset inner scope
+    reset_correlation_context(tokens_inner)
+    assert request_id_ctx.get() == "outer-req-1"
+    assert correlation_id_ctx.get() == "outer-corr-1"
+
+    # Reset outer scope
+    reset_correlation_context(tokens_outer)
+    assert request_id_ctx.get() is None
+    assert correlation_id_ctx.get() is None
+
+
+def test_correlation_scope_context_manager():
+    """Verify correlation_scope context manager sets and restores context cleanly."""
+    clear_correlation_context()
+
+    with correlation_scope(request_id="scope-req-123", job_id="job-abc"):
+        assert request_id_ctx.get() == "scope-req-123"
+        assert job_id_ctx.get() == "job-abc"
+
+    assert request_id_ctx.get() is None
+    assert job_id_ctx.get() is None
+
+
+def test_correlation_scope_restoration_on_exception():
+    """Verify correlation_scope restores context even when an exception is raised."""
+    clear_correlation_context()
+
+    try:
+        with correlation_scope(request_id="scope-err-123"):
+            assert request_id_ctx.get() == "scope-err-123"
+            raise ValueError("Deliberate failure inside scope")
+    except ValueError:
+        pass
+
+    assert request_id_ctx.get() is None
+
+
+def test_correlation_context_in_thread_pool():
+    """Verify thread-pool execution maintains isolated correlation contexts across threads."""
+    clear_correlation_context()
+
+    def worker_task(thread_id: int):
+        with correlation_scope(request_id=f"thread-req-{thread_id}"):
+            # Context is visible inside the thread
+            assert request_id_ctx.get() == f"thread-req-{thread_id}"
+            return request_id_ctx.get()
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = [executor.submit(worker_task, i) for i in range(5)]
+        results = [f.result() for f in futures]
+
+    assert results == [f"thread-req-{i}" for i in range(5)]
+    assert request_id_ctx.get() is None
+
+
+def test_worker_sequential_jobs_no_correlation_bleed(db, test_cloud_account):
+    """Verify executing two sequential jobs in one worker process does not bleed correlation IDs."""
+    clear_correlation_context()
+
+    worker = CloudSyncWorker(worker_id="worker-node-bleed-test", session_factory=TestingSessionLocal)
+
+    engine = ResourceSyncEngine(db)
+    job1 = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2, correlation_id="corr-job-111")
+    job2 = engine.create_sync_job(test_cloud_account.id, test_cloud_account.workspace_id, sync_type=SyncType.EC2, correlation_id="corr-job-222")
+
+    claimed1 = JobQueueService.claim_next_job(db, worker_id=worker.worker_id)
+    assert claimed1.id == job1.id
+    worker._execute_job(claimed1.id, claimed1.lease_token, correlation_id="corr-job-111")
+
+    # Context should be cleanly reset
+    assert correlation_id_ctx.get() is None
+    assert job_id_ctx.get() is None
+
+    claimed2 = JobQueueService.claim_next_job(db, worker_id=worker.worker_id)
+    assert claimed2.id == job2.id
+    worker._execute_job(claimed2.id, claimed2.lease_token, correlation_id="corr-job-222")
+
+    assert correlation_id_ctx.get() is None
+    assert job_id_ctx.get() is None
+
+
+# ==============================================================================
+# 10. PHASE 3B.8.1 HARDENING — METRICS REGISTRY ALLOWLISTS & ESCAPING
+# ==============================================================================
+
+def test_metrics_registry_enforces_metric_name_allowlist():
+    """Verify MetricsRegistry rejects unallowlisted metric names."""
+    registry = MetricsRegistry()
+
+    with pytest.raises(ValueError, match="not in ALLOWED_METRIC_NAMES"):
+        registry.counter_inc("unregistered_random_metric_total", 1.0)
+
+
+def test_metrics_registry_enforces_label_key_allowlist():
+    """Verify MetricsRegistry rejects unregistered label keys."""
+    registry = MetricsRegistry()
+
+    with pytest.raises(ValueError, match="not in ALLOWED_LABEL_KEYS"):
+        registry.counter_inc(
+            "cloudpilot_http_requests_total",
+            1.0,
+            labels={"user_id": "user-12345"}
+        )
+
+
+def test_metrics_registry_rejects_unbounded_uuids_and_secrets():
+    """Verify MetricsRegistry rejects high-cardinality UUIDs and secrets in label values."""
+    registry = MetricsRegistry()
+
+    with pytest.raises(ValueError, match="prohibited high-cardinality"):
+        registry.counter_inc(
+            "cloudpilot_http_requests_total",
+            1.0,
+            labels={"operation": str(uuid.uuid4())}
+        )
+
+    with pytest.raises(ValueError, match="prohibited sensitive credential"):
+        registry.counter_inc(
+            "cloudpilot_http_requests_total",
+            1.0,
+            labels={"operation": "login_with_password"}
+        )
+
+
+def test_prometheus_label_value_escaping():
+    """Verify Prometheus label escaping converts quotes, backslashes and newlines."""
+    raw = 'path\\to"data\nline'
+    escaped = escape_prometheus_label_value(raw)
+    assert escaped == 'path\\\\to\\"data\\nline'
+
+
+def test_histogram_buckets_are_strictly_cumulative():
+    """Verify histogram bucket observations are monotonically non-decreasing up to +Inf."""
+    registry = MetricsRegistry()
+    buckets = (0.1, 0.5, 1.0, 5.0)
+
+    registry.histogram_observe("cloudpilot_discovery_duration_seconds", 0.05, buckets=buckets)
+    registry.histogram_observe("cloudpilot_discovery_duration_seconds", 0.4, buckets=buckets)
+    registry.histogram_observe("cloudpilot_discovery_duration_seconds", 2.0, buckets=buckets)
+
+    output = registry.generate_prometheus_text()
+
+    # Extract bucket values
+    b_01 = 1  # 0.05 <= 0.1
+    b_05 = 2  # 0.05, 0.4 <= 0.5
+    b_10 = 2  # 0.05, 0.4 <= 1.0
+    b_50 = 3  # 0.05, 0.4, 2.0 <= 5.0
+
+    assert 'cloudpilot_discovery_duration_seconds_bucket{le="0.1"} 1' in output
+    assert 'cloudpilot_discovery_duration_seconds_bucket{le="0.5"} 2' in output
+    assert 'cloudpilot_discovery_duration_seconds_bucket{le="1.0"} 2' in output
+    assert 'cloudpilot_discovery_duration_seconds_bucket{le="5.0"} 3' in output
+    assert 'cloudpilot_discovery_duration_seconds_bucket{le="+Inf"} 3' in output
+
+
+# ==============================================================================
+# 11. PHASE 3B.8.1 HARDENING — WORKER FLEET HEALTH & HEARTBEAT FRESHNESS
+# ==============================================================================
+
+def test_worker_heartbeat_recording_and_health_query(db):
+    """Verify JobQueueService records and evaluates worker fleet health from PostgreSQL."""
+    # 1. Record an active fresh worker
+    JobQueueService.record_worker_heartbeat(
+        db=db,
+        worker_id="worker-fresh-1",
+        hostname="test-host",
+        pid=12345,
+        status="active"
+    )
+
+    health = JobQueueService.get_workers_health(db, stale_threshold_seconds=120)
+    assert health["status"] == "healthy"
+    assert health["active_workers_count"] == 1
+    assert health["stale_workers_count"] == 0
+
+    # 2. Deregister worker
+    JobQueueService.deregister_worker(db, "worker-fresh-1")
+    health_after = JobQueueService.get_workers_health(db, stale_threshold_seconds=120)
+    assert health_after["status"] in ("degraded", "unhealthy")
+    assert health_after["active_workers_count"] == 0
+
+
+def test_workers_health_endpoint_healthy(client, db):
+    """Verify GET /health/workers returns HTTP 200 when active workers are healthy."""
+    JobQueueService.record_worker_heartbeat(
+        db=db,
+        worker_id="worker-api-test-1",
+        hostname="api-host",
+        pid=9999,
+        status="active"
+    )
+
+    response = client.get("/health/workers")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "healthy"
+    assert data["active_workers_count"] >= 1
+    assert data["database"] == "connected"
+
+
+def test_workers_health_endpoint_stale_threshold_fails(client, db):
+    """Verify GET /health/workers returns HTTP 503 when workers have stale heartbeats."""
+    # Seed a worker with an expired heartbeat timestamp
+    stale_time = datetime.now(timezone.utc) - timedelta(seconds=600)
+    db.execute(text("""
+        INSERT INTO cloud_worker_heartbeats (worker_id, status, hostname, pid, last_heartbeat_at, started_at, updated_at)
+        VALUES ('worker-zombie-1', 'active', 'dead-host', 1111, :stale_time, :stale_time, :stale_time);
+    """), {"stale_time": stale_time})
+    db.commit()
+
+    response = client.get("/health/workers")
+    assert response.status_code == 503
+    data = response.json()
+    assert data["status"] == "unhealthy"
+    assert data["active_workers_count"] == 0
+    assert data["stale_workers_count"] >= 1

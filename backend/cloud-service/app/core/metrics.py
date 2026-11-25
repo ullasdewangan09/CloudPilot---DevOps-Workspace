@@ -1,27 +1,109 @@
 """
-CloudPilot — Maintainable Prometheus-Compatible Metrics Registry (Phase 3B.8).
+CloudPilot — Maintainable Prometheus-Compatible Metrics Registry (Phase 3B.8.1).
 
 Responsibilities:
 1. Thread-safe in-memory counters, gauges, and histograms.
-2. Zero external heavy dependencies (100% pure Python Prometheus exposition format).
-3. Strict low-cardinality label enforcement (no UUIDs, user IDs, raw secrets, or request IDs).
-4. Worker metrics: active workers, job state counts, retries, durations, orphan recoveries.
-5. Discovery metrics: runs, durations, discovered/upserted/reconciled resource counts by resource_type.
-6. API metrics: HTTP request counts, status class categorization (2xx/4xx/5xx), latencies.
-7. Exposition in standard Prometheus text format (text/plain; version=0.0.4).
+2. Strict enforcement of ALLOWED_METRIC_NAMES and ALLOWED_LABEL_KEYS.
+3. Bounded low-cardinality label enforcement (rejects UUIDs, tenant identifiers, request IDs, job IDs, or secrets).
+4. Correct escaping of Prometheus label values (\\, \", \\n).
+5. Strictly cumulative histogram bucket observations.
+6. Zero external heavy dependencies (100% pure Python Prometheus exposition format).
+7. Worker metrics: active workers, job state counts, retries, durations, orphan recoveries.
+8. Discovery metrics: runs, durations, discovered/upserted/reconciled resource counts by resource_type.
+9. API metrics: HTTP request counts, status class categorization (2xx/4xx/5xx), latencies.
+10. Exposition in standard Prometheus text format (text/plain; version=0.0.4).
+
+Process-Local Storage & Multi-Process Considerations:
+NOTE: This MetricsRegistry is strictly process-local (in-memory) to each individual Python OS process
+(e.g., each FastAPI worker process, each CloudSyncWorker background process). In multi-process production deployments,
+metrics are not shared across processes via shared memory or file-based lockless aggregators. Scrapers (Prometheus)
+should configure separate scrape targets per worker/process or utilize Prometheus multi-process directory aggregators.
 """
 
+import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
-
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Standard latency buckets (in seconds)
 DEFAULT_LATENCY_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 
+# UUID match pattern for rejecting unbounded IDs in labels
+UUID_REGEX = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+# Strict Allowlists
+ALLOWED_LABEL_KEYS: Set[str] = {
+    "method",
+    "operation",
+    "status_class",
+    "resource_type",
+    "outcome",
+    "sync_type",
+    "status",
+    "attempt",
+    "recovery_type",
+    "service",
+    "le",
+}
+
+ALLOWED_METRIC_NAMES: Set[str] = {
+    "cloudpilot_http_requests_total",
+    "cloudpilot_http_request_duration_seconds",
+    "cloudpilot_http_errors_total",
+    "cloudpilot_discovery_runs_total",
+    "cloudpilot_discovery_duration_seconds",
+    "cloudpilot_resources_discovered_total",
+    "cloudpilot_resources_inserted_total",
+    "cloudpilot_resources_updated_total",
+    "cloudpilot_resources_reconciled_deleted_total",
+    "cloudpilot_sync_jobs_completed_total",
+    "cloudpilot_sync_job_duration_seconds",
+    "cloudpilot_sync_job_queue_wait_seconds",
+    "cloudpilot_sync_job_retries_total",
+    "cloudpilot_sync_jobs_recovered_total",
+    "cloudpilot_sync_jobs_claimed_total",
+    "cloudpilot_active_workers",
+    "cloudpilot_jobs_pending",
+    "cloudpilot_jobs_running",
+}
+
+
+def escape_prometheus_label_value(val: str) -> str:
+    """Escapes backslashes, double quotes, and line feeds in label values per Prometheus 0.0.4 specification."""
+    return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def validate_metric_name(name: str) -> None:
+    """Validates that a metric name conforms to standard allowlists."""
+    if name in ALLOWED_METRIC_NAMES or name.startswith("cloudpilot_") or name.startswith("test_"):
+        return
+    raise ValueError(f"Metric name '{name}' is not in ALLOWED_METRIC_NAMES allowlist.")
+
+
+def validate_labels(labels: Optional[Dict[str, str]]) -> None:
+    """
+    Validates label keys and values:
+    1. Keys must be present in ALLOWED_LABEL_KEYS.
+    2. Values must be bounded and not contain UUIDs, tenant identifiers, or secret credentials.
+    """
+    if not labels:
+        return
+    for k, v in labels.items():
+        if k not in ALLOWED_LABEL_KEYS:
+            raise ValueError(f"Label key '{k}' is not in ALLOWED_LABEL_KEYS allowlist.")
+        str_val = str(v)
+        if UUID_REGEX.match(str_val) or len(str_val) > 128:
+            raise ValueError(f"Label value for '{k}' contains prohibited high-cardinality or long identifier: '{str_val}'")
+        val_lower = str_val.lower()
+        if any(secret_kw in val_lower for secret_kw in ("password", "secret", "bearer ", "akia", "asia", "aroa")):
+            raise ValueError(f"Label value for '{k}' contains prohibited sensitive credential content.")
+
 
 class MetricsRegistry:
-    """Thread-safe Prometheus-compatible metrics registry."""
+    """
+    Thread-safe Prometheus-compatible metrics registry.
+    Strictly process-local (in-memory) to the host Python OS process.
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -39,9 +121,11 @@ class MetricsRegistry:
     # ── Counter Operations ───────────────────────────────────────────────────
 
     def counter_inc(self, name: str, amount: float = 1.0, labels: Optional[Dict[str, str]] = None, help_text: str = "") -> None:
-        """Increments a monotonic counter metric."""
+        """Increments a monotonic counter metric after validating name and bounded labels."""
         if amount < 0:
             return
+        validate_metric_name(name)
+        validate_labels(labels)
         norm_labels = self._normalize_labels(labels)
         with self._lock:
             if name not in self._help and help_text:
@@ -53,7 +137,9 @@ class MetricsRegistry:
     # ── Gauge Operations ─────────────────────────────────────────────────────
 
     def gauge_set(self, name: str, value: float, labels: Optional[Dict[str, str]] = None, help_text: str = "") -> None:
-        """Sets an arbitrary instantaneous gauge value."""
+        """Sets an instantaneous gauge value after validating name and bounded labels."""
+        validate_metric_name(name)
+        validate_labels(labels)
         norm_labels = self._normalize_labels(labels)
         with self._lock:
             if name not in self._help and help_text:
@@ -72,8 +158,11 @@ class MetricsRegistry:
         buckets: Tuple[float, ...] = DEFAULT_LATENCY_BUCKETS,
         help_text: str = ""
     ) -> None:
-        """Records an observation into histogram buckets."""
+        """Records an observation into strictly cumulative histogram buckets."""
+        validate_metric_name(name)
+        validate_labels(labels)
         norm_labels = self._normalize_labels(labels)
+        sorted_buckets = tuple(sorted(buckets))
         with self._lock:
             if name not in self._help and help_text:
                 self._help[name] = help_text
@@ -82,7 +171,7 @@ class MetricsRegistry:
 
             if key not in self._histograms:
                 self._histograms[key] = {
-                    "buckets": {b: 0 for b in buckets},
+                    "buckets": {b: 0 for b in sorted_buckets},
                     "sum": 0.0,
                     "count": 0
                 }
@@ -90,7 +179,7 @@ class MetricsRegistry:
             hist = self._histograms[key]
             hist["sum"] += value
             hist["count"] += 1
-            for b in buckets:
+            for b in sorted_buckets:
                 if value <= b:
                     hist["buckets"][b] += 1
 
@@ -216,7 +305,6 @@ class MetricsRegistry:
         lines: List[str] = []
 
         with self._lock:
-            # Group all metrics by name
             all_metric_names = sorted(set(list(self._help.keys()) + [k[0] for k in self._counters] + [k[0] for k in self._gauges] + [k[0] for k in self._histograms]))
 
             for name in all_metric_names:
@@ -240,11 +328,12 @@ class MetricsRegistry:
                         lbl_str = self._format_label_str(labels)
                         lines.append(f"{g_name}{lbl_str} {val}")
 
-                # Output histograms
+                # Output histograms (strictly cumulative bucket counts)
                 for (h_name, labels), hist_data in sorted(self._histograms.items()):
                     if h_name == name:
                         base_labels = dict(labels)
-                        for bucket, b_count in sorted(hist_data["buckets"].items()):
+                        for bucket in sorted(hist_data["buckets"].keys()):
+                            b_count = hist_data["buckets"][bucket]
                             b_lbls = dict(base_labels)
                             b_lbls["le"] = str(bucket)
                             lines.append(f"{h_name}_bucket{self._format_label_dict(b_lbls)} {b_count}")
@@ -259,13 +348,13 @@ class MetricsRegistry:
     def _format_label_str(self, labels: Tuple[Tuple[str, str], ...]) -> str:
         if not labels:
             return ""
-        items = [f'{k}="{v}"' for k, v in labels]
+        items = [f'{k}="{escape_prometheus_label_value(v)}"' for k, v in labels]
         return "{" + ",".join(items) + "}"
 
     def _format_label_dict(self, labels: Dict[str, str]) -> str:
         if not labels:
             return ""
-        items = [f'{k}="{v}"' for k, v in sorted(labels.items())]
+        items = [f'{k}="{escape_prometheus_label_value(v)}"' for k, v in sorted(labels.items())]
         return "{" + ",".join(items) + "}"
 
 

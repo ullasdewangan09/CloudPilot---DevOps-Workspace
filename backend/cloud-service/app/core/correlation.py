@@ -1,5 +1,5 @@
 """
-CloudPilot — Request & Job Correlation Tracking (Phase 3B.8).
+CloudPilot — Request & Job Correlation Tracking (Phase 3B.8.1).
 
 Responsibilities:
 1. Validates and extracts incoming HTTP X-Request-ID / X-Correlation-ID headers.
@@ -7,6 +7,7 @@ Responsibilities:
 3. Injects correlation headers into outgoing HTTP responses.
 4. Propagates correlation IDs into structured logging context and database jobs.
 5. Emits structured access and latency metrics for API requests.
+6. Restores prior ContextVar state cleanly via reset_correlation_context in finally blocks.
 """
 
 import re
@@ -21,6 +22,7 @@ from app.core.logging import (
     request_id_ctx,
     correlation_id_ctx,
     set_correlation_context,
+    reset_correlation_context,
     clear_correlation_context,
     get_logger,
 )
@@ -57,6 +59,7 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
     """
     ASGI middleware ensuring every HTTP request carries a verified request and correlation ID,
     records execution latency, and injects tracking headers into responses.
+    Restores caller correlation context upon request completion.
     """
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
@@ -69,8 +72,8 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
         request_id = sanitize_correlation_id(incoming_req_id)
         correlation_id = sanitize_correlation_id(incoming_corr_id)
 
-        # Store in contextvars
-        set_correlation_context(request_id=request_id, correlation_id=correlation_id)
+        # Store in contextvars with exact token capture
+        ctx_tokens = set_correlation_context(request_id=request_id, correlation_id=correlation_id)
 
         try:
             response = await call_next(request)
@@ -133,4 +136,4 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
             raise exc
 
         finally:
-            clear_correlation_context()
+            reset_correlation_context(ctx_tokens)

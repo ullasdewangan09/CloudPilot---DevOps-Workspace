@@ -10,6 +10,7 @@ from app.core.cache import cache_manager
 from app.core.logging import setup_logging, get_logger
 from app.core.correlation import CorrelationMiddleware
 from app.core.metrics import metrics_registry
+from app.services.job_queue import JobQueueService
 from app.api.cloud_accounts import router as cloud_accounts_router
 
 # Initialize structured logging and database tables
@@ -81,9 +82,9 @@ def readiness_check(response: Response):
     Readiness probe verifying operational dependencies (PostgreSQL, Redis).
     Returns HTTP 503 if PostgreSQL is unavailable.
     Reports Redis as connected or degraded (cache-aside fallback).
+    Never exposes raw database exception messages.
     """
     db_status = "connected"
-    db_error = None
     try:
         db = SessionLocal()
         try:
@@ -92,7 +93,7 @@ def readiness_check(response: Response):
             db.close()
     except Exception as exc:
         db_status = "disconnected"
-        db_error = str(exc)
+        logger.error(f"Readiness database probe failed: {exc}", exc_info=True)
 
     redis_healthy = cache_manager.ping()
     redis_status = "connected" if redis_healthy else "degraded"
@@ -104,15 +105,45 @@ def readiness_check(response: Response):
             "service": "cloud-service",
             "database": db_status,
             "redis": redis_status,
-            "error": db_error
         }
 
     return {
         "status": "ready",
         "service": "cloud-service",
         "database": db_status,
-        "redis": redis_status
+        "redis": redis_status,
     }
+
+
+@app.get("/health/workers", tags=["Health"])
+def workers_health_check(response: Response):
+    """
+    Evaluates background synchronization worker health using durable PostgreSQL worker heartbeat records.
+    Returns 200 OK when database is accessible and active workers have refreshed heartbeats recently.
+    Returns 503 SERVICE UNAVAILABLE if database is inaccessible or worker fleet is unhealthy.
+    """
+    try:
+        db = SessionLocal()
+        try:
+            worker_health = JobQueueService.get_workers_health(db)
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.error(f"Worker health check failed to query database: {exc}", exc_info=True)
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {
+            "status": "unhealthy",
+            "service": "cloud-service",
+            "database": "disconnected",
+            "active_workers_count": 0,
+            "stale_workers_count": 0,
+            "workers": [],
+        }
+
+    if worker_health["status"] == "unhealthy" or worker_health["active_workers_count"] == 0:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+    return worker_health
 
 
 @app.get("/health", tags=["Health"])
