@@ -81,6 +81,9 @@ pytest backend/cloud-service/tests/test_sync_worker.py -v
 # Run Observability, Monitoring & Reliability tests specifically (Phase 3B.8):
 pytest backend/cloud-service/tests/test_observability.py -v
 
+# Run Resource Relationship Engine tests specifically (Phase 3C.1):
+pytest backend/cloud-service/tests/test_resource_relationships.py -v
+
 # Measure coverage for Auth Service:
 pytest backend/auth-service/tests --cov=app --cov-report=term-missing
 
@@ -265,7 +268,26 @@ curl -X POST http://localhost:8001/api/v1/cloud/accounts/<account-id>/sync \
 # Sensitive tokens, credentials, and passwords are automatically scrubbed.
 
 -------------------------------------------------------------------------------
-12. INTERACTIVE PORTALS & DOCUMENTATION URLS
+12. RESOURCE RELATIONSHIP ENGINE APIs (PHASE 3C.1)
+-------------------------------------------------------------------------------
+# List workspace relationships (with optional filters):
+curl "http://localhost:8001/api/v1/cloud/relationships?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# List account relationships:
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/relationships" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Get incoming & outgoing relationships for a specific resource:
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/relationships?direction=all" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Get directly connected resources for a specific resource:
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/connections?direction=all" \
+  -H "Authorization: Bearer <jwt-token>"
+
+-------------------------------------------------------------------------------
+13. INTERACTIVE PORTALS & DOCUMENTATION URLS
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs

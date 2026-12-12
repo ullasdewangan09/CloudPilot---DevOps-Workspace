@@ -131,3 +131,10 @@ class CloudAccount(Base):
         cascade="all, delete-orphan",
         passive_deletes=True
     )
+
+    resource_relationships = relationship(
+        "CloudResourceRelationship",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )

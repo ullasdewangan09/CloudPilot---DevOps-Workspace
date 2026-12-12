@@ -195,10 +195,14 @@ class MetricsRegistry:
                 operation = "sync"
             elif "/resources" in path:
                 operation = "resources"
+            elif "/relationships" in path:
+                operation = "relationships"
             elif "/verify" in path:
                 operation = "verify"
             else:
                 operation = "accounts"
+        elif "/relationships" in path or "/connections" in path:
+            operation = "relationships"
         elif path.startswith("/health"):
             operation = "health"
 

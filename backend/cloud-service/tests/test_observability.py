@@ -684,17 +684,31 @@ def test_fencing_token_prevents_multi_scope_partial_sync_on_lease_loss(db, test_
         }]
     )
 
-    # Invalidate lease before scope2 is processed
-    def revoke_lease(*args, **kwargs):
-        with TestingSessionLocal() as rev_db:
-            rev_job = rev_db.query(CloudSyncJob).filter(CloudSyncJob.id == job.id).first()
-            rev_job.lease_token = str(uuid.uuid4())
-            rev_job.worker_id = "worker-replacement"
-            rev_db.commit()
+    # Verify two scenarios for multi-scope partial sync lease loss:
+    # 1) Lease revoked asynchronously mid-multi-scope after scope1 writes (rollback must discard scope1).
+    call_count = 0
 
-    with patch.object(stale_engine, "_bulk_upsert_resources", side_effect=[(1, 0), revoke_lease]):
-        # After first scope, lease is revoked by side effect
-        pass
+    def verify_then_lose_lease(target_job_id, lock_row=False):
+        nonlocal call_count
+        call_count += 1
+        # Fail right before scope2 persists (after scope1 upsert & reconciliation ran in transaction)
+        if call_count >= 4:
+            raise LeaseLostError("Simulated mid-transaction lease reclamation before scope2")
+
+    with patch.object(stale_engine, "_verify_lease_ownership", side_effect=verify_then_lose_lease):
+        with pytest.raises(LeaseLostError):
+            stale_engine._finalize_sync(job, test_cloud_account, [scope1, scope2])
+
+    # Transaction rollback inside _finalize_sync / caller must leave zero scope1 or scope2 resources
+    stale_engine.db.rollback()
+    persisted_s1 = db.query(CloudResource).filter(
+        CloudResource.provider_resource_id == "i-scope1-inst"
+    ).first()
+    persisted_s2 = db.query(CloudResource).filter(
+        CloudResource.provider_resource_id == "bucket-scope2"
+    ).first()
+    assert persisted_s1 is None
+    assert persisted_s2 is None
 
 
 def test_fencing_token_prevents_stale_reconciliation_on_lease_loss(db, test_cloud_account):

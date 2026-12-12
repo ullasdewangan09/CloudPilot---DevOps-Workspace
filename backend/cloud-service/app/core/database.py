@@ -120,6 +120,20 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_cloud_resources_tags
             ON cloud_resources USING GIN (tags);
         """))
+        # Phase 3C.1 Idempotent Composite Unique Constraint enabling cross-account/tenant FK integrity
+        conn.execute(text("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'uq_cloud_resources_id_account_workspace'
+                ) THEN
+                    ALTER TABLE cloud_resources
+                    ADD CONSTRAINT uq_cloud_resources_id_account_workspace
+                    UNIQUE (id, cloud_account_id, workspace_id);
+                END IF;
+            END
+            $$;
+        """))
 
         # 3. cloud_sync_jobs table
         conn.execute(text("""
@@ -210,4 +224,44 @@ def init_db(target_engine=None):
         conn.execute(text("""
             CREATE INDEX IF NOT EXISTS ix_cloud_worker_heartbeats_last_heartbeat
             ON cloud_worker_heartbeats (last_heartbeat_at);
+        """))
+
+        # 5. cloud_resource_relationships table (Phase 3C.1)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS cloud_resource_relationships (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                source_resource_id UUID NOT NULL REFERENCES cloud_resources(id) ON DELETE CASCADE,
+                target_resource_id UUID NOT NULL REFERENCES cloud_resources(id) ON DELETE CASCADE,
+                relationship_type VARCHAR(64) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_resource_relationship
+                    UNIQUE (cloud_account_id, source_resource_id, target_resource_id, relationship_type),
+                CONSTRAINT ck_relationship_no_self_loop
+                    CHECK (source_resource_id <> target_resource_id),
+                CONSTRAINT fk_rel_source_account_workspace
+                    FOREIGN KEY (source_resource_id, cloud_account_id, workspace_id)
+                    REFERENCES cloud_resources(id, cloud_account_id, workspace_id) ON DELETE CASCADE,
+                CONSTRAINT fk_rel_target_account_workspace
+                    FOREIGN KEY (target_resource_id, cloud_account_id, workspace_id)
+                    REFERENCES cloud_resources(id, cloud_account_id, workspace_id) ON DELETE CASCADE
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_rel_workspace_id
+            ON cloud_resource_relationships (workspace_id);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_rel_account_type
+            ON cloud_resource_relationships (cloud_account_id, relationship_type);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_rel_source
+            ON cloud_resource_relationships (source_resource_id, relationship_type);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_rel_target
+            ON cloud_resource_relationships (target_resource_id, relationship_type);
         """))

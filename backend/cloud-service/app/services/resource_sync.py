@@ -47,6 +47,7 @@ from app.providers.aws.ec2 import EC2Discovery
 from app.providers.aws.s3 import S3Discovery
 from app.providers.aws.vpc import VPCDiscovery
 from app.providers.aws.rds import RDSDiscovery
+from app.services.relationship_engine import RelationshipEngine
 from app.core.logging import get_logger, correlation_id_ctx, request_id_ctx
 from app.core.metrics import metrics_registry
 
@@ -264,21 +265,28 @@ class ResourceSyncEngine:
 
         return recovered_count
 
-    def _verify_lease_ownership(self, job_id: uuid.UUID) -> None:
+    def _verify_lease_ownership(self, job_id: uuid.UUID, lock_row: bool = False) -> None:
         """
         Verifies that this worker holds the active lease token and the job is running.
+        When lock_row=True, acquires a PostgreSQL FOR UPDATE row lock inside the current
+        transaction so another worker cannot reclaim or modify the job row before commit.
         Raises LeaseLostError if the lease token was modified, expired, or reclaimed.
         """
         if not (self.worker_id and self.lease_token):
             return
 
-        current_lease = self.db.query(CloudSyncJob.lease_token).filter(
+        query = self.db.query(CloudSyncJob.lease_token).filter(
             CloudSyncJob.id == job_id,
             CloudSyncJob.worker_id == self.worker_id,
             CloudSyncJob.status == SyncStatus.RUNNING.value
-        ).scalar()
+        )
+        if lock_row:
+            query = query.with_for_update()
+
+        current_lease = query.scalar()
 
         if current_lease != self.lease_token:
+            self.db.rollback()
             logger.warning(
                 f"Fencing violation: worker '{self.worker_id}' lost lease token for job {job_id}",
                 extra={"operation": "lease_lost", "job_id": str(job_id), "worker_id": self.worker_id}
@@ -286,12 +294,39 @@ class ResourceSyncEngine:
             raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job_id}")
 
     def _heartbeat(self, job: CloudSyncJob) -> None:
-        """Pushes a heartbeat timestamp update to PostgreSQL for the active running job."""
+        """
+        Atomically pushes a heartbeat timestamp update to PostgreSQL for the active running job.
+        Uses a conditional UPDATE fenced by (worker_id, lease_token, status='running').
+        """
+        now_utc = datetime.now(timezone.utc)
         if self.worker_id and self.lease_token:
-            self._verify_lease_ownership(job.id)
+            stmt = text("""
+                UPDATE cloud_sync_jobs
+                SET heartbeat_at = :now,
+                    updated_at = :now
+                WHERE id = :job_id
+                  AND worker_id = :worker_id
+                  AND lease_token = :lease_token
+                  AND status = 'running'
+            """)
+            res = self.db.execute(stmt, {
+                "now": now_utc,
+                "job_id": job.id,
+                "worker_id": self.worker_id,
+                "lease_token": self.lease_token,
+            })
+            if res.rowcount == 0:
+                self.db.rollback()
+                logger.warning(
+                    f"Fencing violation during heartbeat: worker '{self.worker_id}' lost lease for job {job.id}",
+                    extra={"operation": "lease_lost", "job_id": str(job.id), "worker_id": self.worker_id}
+                )
+                raise LeaseLostError(f"Worker '{self.worker_id}' lost lease token {self.lease_token} for job {job.id}")
+            self.db.commit()
+            return
 
         try:
-            job.heartbeat_at = datetime.now(timezone.utc)
+            job.heartbeat_at = now_utc
             self.db.commit()
         except Exception as exc:
             logger.warning(f"Heartbeat pulse failed for job {job.id}: {exc}")
@@ -404,9 +439,6 @@ class ResourceSyncEngine:
         sync_type = job.sync_type
 
         try:
-            # PostgreSQL advisory lock for the critical persistence & reconciliation phase
-            self._acquire_account_lock(account.id)
-
             if sync_type in (SyncType.FULL.value, SyncType.EC2.value):
                 scope_results.extend(self._discover_ec2(session_manager, target_regions))
                 self._heartbeat(job)
@@ -587,9 +619,22 @@ class ResourceSyncEngine:
         Executes atomic bulk upserts and safe scoped reconciliation.
         Calculates aggregate statistics and determines final job state.
         """
-        # Fencing validation before writing resources
+        # Acquire transaction-scoped PostgreSQL advisory lock for this cloud account
+        # and row-level FOR UPDATE lock on the job row inside the single persistence transaction
+        if not self._acquire_account_lock(account.id):
+            self.db.rollback()
+            raise ConcurrentSyncError(
+                f"Could not acquire database persistence lock for cloud account {account.id}; "
+                "another synchronization transaction is committing."
+            )
+
+        # Fencing validation with FOR UPDATE inside the persistence transaction
         if self.worker_id and self.lease_token:
-            self._verify_lease_ownership(job.id)
+            try:
+                self._verify_lease_ownership(job.id, lock_row=True)
+            except LeaseLostError:
+                self.db.rollback()
+                raise
 
         total_discovered = 0
         total_inserted = 0
@@ -601,6 +646,7 @@ class ResourceSyncEngine:
 
         successful_scopes = 0
         failed_scopes = 0
+        completed_scope_keys: Set[Tuple[str, str]] = set()
 
         now_utc = datetime.now(timezone.utc)
 
@@ -658,6 +704,22 @@ class ResourceSyncEngine:
             )
             total_deleted += deleted_count
             summary_by_service[svc]["deleted"] += deleted_count
+            completed_scope_keys.add((scope.resource_type, scope.region))
+
+        # 3. Synchronize Resource Relationships within the same fenced transaction
+        relationship_stats = {"created": 0, "deleted": 0, "total_active": 0}
+        if completed_scope_keys:
+            relationship_stats = RelationshipEngine.sync_relationships_for_scopes(
+                db=self.db,
+                account=account,
+                successful_scopes=completed_scope_keys,
+                timestamp=now_utc,
+                verify_lease_fn=(
+                    (lambda: self._verify_lease_ownership(job.id))
+                    if (self.worker_id and self.lease_token)
+                    else None
+                ),
+            )
 
         # Compute total active resources currently in DB for this cloud account
         active_resource_count = self.db.query(func.count(CloudResource.id)).filter(
@@ -684,7 +746,8 @@ class ResourceSyncEngine:
             "discovered": total_discovered,
             "successful_scopes": successful_scopes,
             "failed_scopes": failed_scopes,
-            "by_service": summary_by_service
+            "by_service": summary_by_service,
+            "relationships": relationship_stats,
         }
 
         # Update Job Record with atomic fencing verification

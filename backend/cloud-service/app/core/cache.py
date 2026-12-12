@@ -198,6 +198,44 @@ class RedisCacheManager:
 
     # ── Versioned Generation Counters (Race Condition Prevention) ────────────
 
+    def bump_workspace_generation(self, workspace_id: uuid.UUID) -> int:
+        """
+        Atomically increments the workspace-level cache generation counter.
+        Used to invalidate workspace-wide relationship caches without touching other tenants.
+        """
+        cli = self.client
+        if not cli:
+            return 1
+        gen_key = f"{KEY_PREFIX}:wsgen:{workspace_id}"
+        try:
+            new_gen = cli.incr(gen_key)
+            if new_gen == 1:
+                new_gen = cli.incr(gen_key)
+            try:
+                cli.expire(gen_key, 2592000)
+            except Exception:
+                pass
+            return int(new_gen)
+        except Exception as exc:
+            logger.warning(f"Failed to increment workspace cache generation for workspace {workspace_id}: {exc}")
+            return 1
+
+    def get_workspace_generation(self, workspace_id: uuid.UUID) -> int:
+        """
+        Fetches the current workspace-level cache generation counter.
+        Defaults to 1 if not set or Redis is unavailable.
+        """
+        cli = self.client
+        if not cli:
+            return 1
+        gen_key = f"{KEY_PREFIX}:wsgen:{workspace_id}"
+        try:
+            val = cli.get(gen_key)
+            return int(val) if val is not None else 1
+        except Exception as exc:
+            logger.warning(f"Failed to fetch workspace cache generation for workspace {workspace_id}: {exc}")
+            return 1
+
     def bump_generation(self, workspace_id: uuid.UUID, account_id: uuid.UUID) -> int:
         """
         Atomically increments the cache generation counter for this tenant account.
@@ -254,6 +292,17 @@ class RedisCacheManager:
         return f"{KEY_PREFIX}:resources:summary:{workspace_id}:{account_id}:{gen}:{del_flag}"
 
     @staticmethod
+    def _hash_params(params: Dict[str, Any]) -> str:
+        """Produces a canonical, deterministic 16-char SHA-256 hash of query parameters."""
+        norm_params = {
+            str(k): (str(v) if isinstance(v, uuid.UUID) else v)
+            for k, v in sorted(params.items())
+            if v is not None and v != ""
+        }
+        serialized = json.dumps(norm_params, sort_keys=True)
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
     def build_list_key(
         workspace_id: uuid.UUID,
         account_id: uuid.UUID,
@@ -264,15 +313,57 @@ class RedisCacheManager:
         Builds deterministic versioned cache key for filtered resource listings using SHA-256 query hash.
         """
         gen = generation if generation is not None else 1
-        # Normalize params: sort keys, remove None and empty strings, convert UUIDs to string
-        norm_params = {
-            str(k): (str(v) if isinstance(v, uuid.UUID) else v)
-            for k, v in sorted(params.items())
-            if v is not None and v != ""
-        }
-        serialized = json.dumps(norm_params, sort_keys=True)
-        query_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        query_hash = RedisCacheManager._hash_params(params)
         return f"{KEY_PREFIX}:resources:list:{workspace_id}:{account_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_workspace_relationships_key(
+        workspace_id: uuid.UUID,
+        params: Dict[str, Any],
+        ws_generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for workspace relationship listings."""
+        gen = ws_generation if ws_generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:relationships:workspace:{workspace_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_account_relationships_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for account relationship listings."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:relationships:account:{workspace_id}:{account_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_resource_relationships_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        resource_id: uuid.UUID,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for per-resource relationship listings."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:relationships:resource:{workspace_id}:{account_id}:{resource_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_resource_connections_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        resource_id: uuid.UUID,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for connected resource listings."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:relationships:connections:{workspace_id}:{account_id}:{resource_id}:{gen}:{query_hash}"
 
     @staticmethod
     def build_sync_status_key(
@@ -359,25 +450,29 @@ class RedisCacheManager:
         Never touches keys belonging to other workspaces or accounts.
         Returns the count of invalidated keys.
         """
-        # 1. Atomically increment generation counter (prevents stale write race conditions)
+        # 1. Atomically increment generation counters (prevents stale write race conditions)
         self.bump_generation(workspace_id, account_id)
+        self.bump_workspace_generation(workspace_id)
 
         cli = self.client
         if not cli:
             return 0
 
-        # Match all keys containing :{workspace_id}:{account_id}
-        pattern = f"{KEY_PREFIX}:*:{workspace_id}:{account_id}*"
+        # Match all keys containing :{workspace_id}:{account_id} and workspace relationship listings
+        account_pattern = f"{KEY_PREFIX}:*:{workspace_id}:{account_id}*"
+        ws_rel_pattern = f"{KEY_PREFIX}:relationships:workspace:{workspace_id}:*"
         invalidated_count = 0
 
         try:
-            # Use scan_iter for non-blocking cursor-based iteration, preserving :gen: counter
+            # Use scan_iter for non-blocking cursor-based iteration, preserving :gen:/:wsgen: counters
             keys = [
-                k for k in cli.scan_iter(match=pattern, count=100)
+                k for k in cli.scan_iter(match=account_pattern, count=100)
                 if f":gen:{workspace_id}:{account_id}" not in k
             ]
-            if keys:
-                invalidated_count = cli.delete(*keys)
+            ws_keys = list(cli.scan_iter(match=ws_rel_pattern, count=100))
+            all_keys = list(set(keys + ws_keys))
+            if all_keys:
+                invalidated_count = cli.delete(*all_keys)
                 logger.info(
                     f"Invalidated {invalidated_count} cache keys for account {account_id} "
                     f"in workspace {workspace_id}."

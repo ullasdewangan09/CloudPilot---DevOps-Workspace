@@ -143,23 +143,35 @@ class JobQueueService:
         lease_token: Optional[str] = None
     ) -> bool:
         """
-        Refreshes heartbeat_at timestamp for an active running job.
-        Validates worker_id and fencing lease_token to guarantee current lease ownership.
+        Atomically refreshes heartbeat_at timestamp for an active running job.
+        Validates worker_id and fencing lease_token inside the single conditional UPDATE
+        to guarantee current lease ownership without check-then-act races.
         Returns True if heartbeat was updated, False if lease was lost.
         """
         now = datetime.now(timezone.utc)
         try:
-            query = db.query(CloudSyncJob).filter(
-                CloudSyncJob.id == job_id,
-                CloudSyncJob.status == SyncStatus.RUNNING.value
-            )
+            clauses = ["id = :job_id", "status = :running_status"]
+            params: Dict[str, Any] = {
+                "now": now,
+                "job_id": job_id,
+                "running_status": SyncStatus.RUNNING.value,
+            }
             if worker_id:
-                query = query.filter(CloudSyncJob.worker_id == worker_id)
+                clauses.append("worker_id = :worker_id")
+                params["worker_id"] = worker_id
             if lease_token:
-                query = query.filter(CloudSyncJob.lease_token == lease_token)
+                clauses.append("lease_token = :lease_token")
+                params["lease_token"] = lease_token
 
-            job = query.first()
-            if not job:
+            stmt = text(f"""
+                UPDATE cloud_sync_jobs
+                SET heartbeat_at = :now,
+                    updated_at = :now
+                WHERE {' AND '.join(clauses)}
+            """)
+            res = db.execute(stmt, params)
+            if res.rowcount == 0:
+                db.rollback()
                 logger.warning(
                     f"Heartbeat rejected: worker '{worker_id}' does not hold active lease for job {job_id}",
                     extra={
@@ -171,8 +183,6 @@ class JobQueueService:
                 )
                 return False
 
-            job.heartbeat_at = now
-            job.updated_at = now
             db.commit()
             return True
         except Exception as exc:

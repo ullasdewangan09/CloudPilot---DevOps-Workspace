@@ -165,3 +165,59 @@ class CloudAccountVerifyResponse(BaseModel):
     assumed_role_arn: str
     user_id: Optional[str] = None
     verified_at: datetime
+
+
+# ── Resource Relationship Schemas (Phase 3C.1) ───────────────────────────────
+
+class ConnectedResourceNodeSchema(BaseModel):
+    """Sanitized resource summary attached to relationship & connection API responses."""
+    id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    provider: str
+    resource_type: str
+    provider_resource_id: str
+    name: Optional[str] = None
+    region: str
+    status: str
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CloudResourceRelationshipResponse(BaseModel):
+    id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    source_resource_id: uuid.UUID
+    target_resource_id: uuid.UUID
+    relationship_type: str
+    source_resource: Optional[ConnectedResourceNodeSchema] = None
+    target_resource: Optional[ConnectedResourceNodeSchema] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CloudResourceRelationshipListResponse(BaseModel):
+    items: List[CloudResourceRelationshipResponse]
+    total: int
+    page: int
+    limit: int
+
+
+class ResourceConnectionItem(BaseModel):
+    direction: str  # "outgoing" | "incoming"
+    relationship_id: uuid.UUID
+    relationship_type: str
+    resource: ConnectedResourceNodeSchema
+    created_at: datetime
+    updated_at: datetime
+
+
+class ResourceConnectionsResponse(BaseModel):
+    resource_id: uuid.UUID
+    items: List[ResourceConnectionItem]
+    total: int
+    page: int
+    limit: int

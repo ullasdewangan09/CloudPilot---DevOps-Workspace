@@ -4,6 +4,8 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
+    CheckConstraint,
     Integer,
     String,
     Boolean,
@@ -46,6 +48,12 @@ class ResourceType(str, enum.Enum):
     RDS_CLUSTER = "rds_cluster"
 
 
+class RelationshipType(str, enum.Enum):
+    IN_SUBNET = "in_subnet"
+    BELONGS_TO_VPC = "belongs_to_vpc"
+    USES_SECURITY_GROUP = "uses_security_group"
+
+
 class _UserRef(Base):
     """Read-only reference to shared users table for ORM foreign key resolution."""
     __tablename__ = "users"
@@ -67,6 +75,12 @@ class CloudResource(Base):
             "resource_type",
             "provider_resource_id",
             name="uq_account_resource_type_provider_id"
+        ),
+        UniqueConstraint(
+            "id",
+            "cloud_account_id",
+            "workspace_id",
+            name="uq_cloud_resources_id_account_workspace"
         ),
         Index("ix_cloud_resources_account_type", "cloud_account_id", "resource_type"),
         Index("ix_cloud_resources_last_discovered", "cloud_account_id", "resource_type", "last_discovered_at"),
@@ -427,5 +441,123 @@ class CloudWorkerHeartbeat(Base):
         nullable=False,
         server_default=func.now(),
         onupdate=func.now()
+    )
+
+
+class CloudResourceRelationship(Base):
+    """
+    Directed Infrastructure Resource Relationship model (Phase 3C.1).
+    Represents structural and network connectivity between two active CloudResource records
+    (e.g., ec2_instance -> subnet, ec2_instance -> vpc, ec2_instance -> security_group,
+    subnet -> vpc, security_group -> vpc, rds_instance -> vpc, rds_instance -> security_group).
+
+    Database-Level Tenant & Account Consistency:
+    Composite foreign keys referencing (id, cloud_account_id, workspace_id) on cloud_resources
+    physically prevent relationships from spanning across cloud accounts or workspaces.
+    """
+    __tablename__ = "cloud_resource_relationships"
+    __table_args__ = (
+        UniqueConstraint(
+            "cloud_account_id",
+            "source_resource_id",
+            "target_resource_id",
+            "relationship_type",
+            name="uq_resource_relationship"
+        ),
+        CheckConstraint(
+            "source_resource_id <> target_resource_id",
+            name="ck_relationship_no_self_loop"
+        ),
+        ForeignKeyConstraint(
+            ["source_resource_id", "cloud_account_id", "workspace_id"],
+            ["cloud_resources.id", "cloud_resources.cloud_account_id", "cloud_resources.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_rel_source_account_workspace"
+        ),
+        ForeignKeyConstraint(
+            ["target_resource_id", "cloud_account_id", "workspace_id"],
+            ["cloud_resources.id", "cloud_resources.cloud_account_id", "cloud_resources.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_rel_target_account_workspace"
+        ),
+        Index("ix_cloud_rel_workspace_id", "workspace_id"),
+        Index("ix_cloud_rel_account_type", "cloud_account_id", "relationship_type"),
+        Index("ix_cloud_rel_source", "source_resource_id", "relationship_type"),
+        Index("ix_cloud_rel_target", "target_resource_id", "relationship_type"),
+        {"extend_existing": True}
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    source_resource_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_resources.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    target_resource_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_resources.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    relationship_type = Column(
+        String(64),
+        nullable=False,
+        index=True
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now()
+    )
+
+    source_resource = relationship(
+        "CloudResource",
+        foreign_keys=[source_resource_id],
+        primaryjoin="CloudResourceRelationship.source_resource_id == CloudResource.id",
+        passive_deletes=True,
+    )
+
+    target_resource = relationship(
+        "CloudResource",
+        foreign_keys=[target_resource_id],
+        primaryjoin="CloudResourceRelationship.target_resource_id == CloudResource.id",
+        passive_deletes=True,
+    )
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="resource_relationships",
+        passive_deletes=True,
     )
 

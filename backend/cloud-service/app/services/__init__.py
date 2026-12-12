@@ -8,11 +8,14 @@ from app.services.resource_sync import (
     DiscoveryScopeResult,
 )
 from app.services.job_queue import JobQueueService
+from app.services.relationship_engine import RelationshipExtractor, RelationshipEngine
 
 __all__ = [
     "ResourceSyncEngine",
     "AsyncSyncRunner",
     "JobQueueService",
+    "RelationshipExtractor",
+    "RelationshipEngine",
     "SyncEngineError",
     "ConcurrentSyncError",
     "CloudAccountNotFoundError",

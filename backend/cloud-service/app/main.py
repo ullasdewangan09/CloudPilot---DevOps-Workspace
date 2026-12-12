@@ -12,6 +12,7 @@ from app.core.correlation import CorrelationMiddleware
 from app.core.metrics import metrics_registry
 from app.services.job_queue import JobQueueService
 from app.api.cloud_accounts import router as cloud_accounts_router
+from app.api.relationships import router as relationships_router
 
 # Initialize structured logging and database tables
 setup_logging()
@@ -181,4 +182,10 @@ app.include_router(
     cloud_accounts_router,
     prefix="/api/v1/cloud/accounts",
     tags=["Cloud Accounts"]
+)
+
+app.include_router(
+    relationships_router,
+    prefix="/api/v1/cloud",
+    tags=["Cloud Relationships"]
 )

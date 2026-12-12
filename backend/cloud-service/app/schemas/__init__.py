@@ -17,6 +17,11 @@ from app.schemas.cloud_resource import (
     SyncTriggerRequest,
     SyncTriggerResponse,
     CloudAccountVerifyResponse,
+    ConnectedResourceNodeSchema,
+    CloudResourceRelationshipResponse,
+    CloudResourceRelationshipListResponse,
+    ResourceConnectionItem,
+    ResourceConnectionsResponse,
 )
 
 __all__ = [
@@ -36,4 +41,9 @@ __all__ = [
     "SyncTriggerRequest",
     "SyncTriggerResponse",
     "CloudAccountVerifyResponse",
+    "ConnectedResourceNodeSchema",
+    "CloudResourceRelationshipResponse",
+    "CloudResourceRelationshipListResponse",
+    "ResourceConnectionItem",
+    "ResourceConnectionsResponse",
 ]
