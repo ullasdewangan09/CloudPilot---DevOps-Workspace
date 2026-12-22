@@ -271,3 +271,74 @@ def test_normalize_rds_instance_no_secrets():
 
     json.dumps(normalized)
 
+
+def test_normalize_security_group_rules_extraction():
+    """Verify Security Group normalizer extracts sanitized ingress/egress rules for exposure analysis."""
+    raw_sg = {
+        "GroupId": "sg-exposure-01",
+        "GroupName": "app-ingress",
+        "Description": "App and SSH ingress",
+        "VpcId": "vpc-112233",
+        "IpPermissions": [
+            {
+                "IpProtocol": "tcp",
+                "FromPort": 22,
+                "ToPort": 22,
+                "IpRanges": [{"CidrIp": "0.0.0.0/0", "Description": "Public SSH"}],
+                "Ipv6Ranges": [{"CidrIpv6": "::/0"}],
+                "UserIdGroupPairs": [{"GroupId": "sg-bastion"}],
+                "PrefixListIds": [{"PrefixListId": "pl-12345"}],
+            },
+            {
+                "IpProtocol": "-1",
+            },
+        ],
+        "IpPermissionsEgress": [
+            {
+                "IpProtocol": "-1",
+                "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+            }
+        ],
+        "Tags": [{"Key": "Name", "Value": "app-ingress-tag"}],
+    }
+
+    normalized = ResourceNormalizer.normalize_security_group(raw_sg, "us-west-2")
+    assert normalized["resource_type"] == ResourceType.SECURITY_GROUP.value
+    assert normalized["name"] == "app-ingress-tag"
+    assert normalized["metadata"]["ingress_rule_count"] == 2
+    assert normalized["metadata"]["egress_rule_count"] == 1
+
+    ingress_rules = normalized["metadata"]["ingress_rules"]
+    assert len(ingress_rules) == 2
+    assert ingress_rules[0]["ip_protocol"] == "tcp"
+    assert ingress_rules[0]["from_port"] == 22
+    assert ingress_rules[0]["to_port"] == 22
+    assert ingress_rules[0]["cidr_ipv4"] == ["0.0.0.0/0"]
+    assert ingress_rules[0]["cidr_ipv6"] == ["::/0"]
+    assert ingress_rules[0]["referenced_group_ids"] == ["sg-bastion"]
+    assert ingress_rules[0]["prefix_list_ids"] == ["pl-12345"]
+    assert ingress_rules[1]["ip_protocol"] == "-1"
+    assert ingress_rules[1]["cidr_ipv4"] == []
+
+    egress_rules = normalized["metadata"]["egress_rules"]
+    assert len(egress_rules) == 1
+    assert egress_rules[0]["ip_protocol"] == "-1"
+    assert egress_rules[0]["cidr_ipv4"] == ["0.0.0.0/0"]
+
+    json.dumps(normalized)
+
+
+def test_normalize_security_group_minimal_missing_rules():
+    """Verify Security Group normalizer handles empty or omitted IpPermissions safely."""
+    raw_sg = {
+        "GroupId": "sg-empty",
+        "GroupName": "empty-sg",
+    }
+    normalized = ResourceNormalizer.normalize_security_group(raw_sg, "us-east-1")
+    assert normalized["metadata"]["ingress_rule_count"] == 0
+    assert normalized["metadata"]["egress_rule_count"] == 0
+    assert normalized["metadata"]["ingress_rules"] == []
+    assert normalized["metadata"]["egress_rules"] == []
+    json.dumps(normalized)
+
+

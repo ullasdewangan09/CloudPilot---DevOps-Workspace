@@ -239,18 +239,66 @@ class ResourceNormalizer:
         }
 
     @staticmethod
+    def _normalize_sg_rules(raw_permissions: Any) -> List[Dict[str, Any]]:
+        """
+        Normalize AWS Security Group IpPermissions / IpPermissionsEgress entries into
+        concise, JSON-serializable rule summaries for exposure intelligence.
+        """
+        if not isinstance(raw_permissions, list):
+            return []
+
+        rules: List[Dict[str, Any]] = []
+        for perm in raw_permissions:
+            if not isinstance(perm, dict):
+                continue
+            cidr_ipv4 = [
+                r.get("CidrIp")
+                for r in (perm.get("IpRanges") or [])
+                if isinstance(r, dict) and r.get("CidrIp")
+            ]
+            cidr_ipv6 = [
+                r.get("CidrIpv6")
+                for r in (perm.get("Ipv6Ranges") or [])
+                if isinstance(r, dict) and r.get("CidrIpv6")
+            ]
+            prefix_list_ids = [
+                p.get("PrefixListId")
+                for p in (perm.get("PrefixListIds") or [])
+                if isinstance(p, dict) and p.get("PrefixListId")
+            ]
+            referenced_group_ids = [
+                g.get("GroupId")
+                for g in (perm.get("UserIdGroupPairs") or [])
+                if isinstance(g, dict) and g.get("GroupId")
+            ]
+            rules.append({
+                "ip_protocol": str(perm.get("IpProtocol", "-1")),
+                "from_port": perm.get("FromPort"),
+                "to_port": perm.get("ToPort"),
+                "cidr_ipv4": cidr_ipv4,
+                "cidr_ipv6": cidr_ipv6,
+                "prefix_list_ids": prefix_list_ids,
+                "referenced_group_ids": referenced_group_ids,
+            })
+        return rules
+
+    @staticmethod
     def normalize_security_group(raw: Dict[str, Any], region: str) -> Dict[str, Any]:
         """
-        Normalize an AWS Security Group.
+        Normalize an AWS Security Group including rule-level CIDR/port metadata.
         """
         group_id = raw.get("GroupId", "")
         tags = parse_aws_tags(raw.get("Tags", []))
         group_name = raw.get("GroupName")
         name = tags.get("Name") or group_name or group_id
 
-        # Count ingress/egress rules safely
-        ingress_count = len(raw.get("IpPermissions", []))
-        egress_count = len(raw.get("IpPermissionsEgress", []))
+        raw_ingress = raw.get("IpPermissions", [])
+        raw_egress = raw.get("IpPermissionsEgress", [])
+        ingress_count = len(raw_ingress) if isinstance(raw_ingress, list) else 0
+        egress_count = len(raw_egress) if isinstance(raw_egress, list) else 0
+
+        ingress_rules = ResourceNormalizer._normalize_sg_rules(raw_ingress)
+        egress_rules = ResourceNormalizer._normalize_sg_rules(raw_egress)
 
         metadata = {
             "vpc_id": raw.get("VpcId"),
@@ -258,6 +306,8 @@ class ResourceNormalizer:
             "description": raw.get("Description"),
             "ingress_rule_count": ingress_count,
             "egress_rule_count": egress_count,
+            "ingress_rules": ingress_rules,
+            "egress_rules": egress_rules,
             "arn": raw.get("SecurityGroupArn"),
         }
 

@@ -265,3 +265,47 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_cloud_rel_target
             ON cloud_resource_relationships (target_resource_id, relationship_type);
         """))
+
+        # 6. cloud_infrastructure_insights table (Phase 3C.2)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS cloud_infrastructure_insights (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                resource_id UUID REFERENCES cloud_resources(id) ON DELETE CASCADE,
+                insight_key VARCHAR(255) NOT NULL,
+                category VARCHAR(50) NOT NULL,
+                severity VARCHAR(20) NOT NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'active',
+                title VARCHAR(255) NOT NULL,
+                description TEXT NOT NULL,
+                evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+                recommendation TEXT NOT NULL,
+                first_detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                resolved_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_account_insight_key
+                    UNIQUE (cloud_account_id, insight_key),
+                CONSTRAINT fk_insight_resource_account_workspace
+                    FOREIGN KEY (resource_id, cloud_account_id, workspace_id)
+                    REFERENCES cloud_resources(id, cloud_account_id, workspace_id) ON DELETE CASCADE
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_insights_workspace_status
+            ON cloud_infrastructure_insights (workspace_id, status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_insights_account_sev_status
+            ON cloud_infrastructure_insights (cloud_account_id, severity, status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_insights_resource
+            ON cloud_infrastructure_insights (resource_id, status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_insights_category
+            ON cloud_infrastructure_insights (cloud_account_id, category);
+        """))

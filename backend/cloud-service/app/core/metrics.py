@@ -190,7 +190,9 @@ class MetricsRegistry:
         status_class = f"{status_code // 100}xx"
         # Bounded operation tag derived from path prefix
         operation = "other"
-        if "/cloud/accounts" in path:
+        if any(seg in path for seg in ("/intelligence", "/insights", "/topology", "/orphans", "/connectivity", "/exposure", "/blast-radius")):
+            operation = "intelligence"
+        elif "/cloud/accounts" in path:
             if "/sync" in path:
                 operation = "sync"
             elif "/resources" in path:

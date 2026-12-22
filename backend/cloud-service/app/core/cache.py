@@ -366,6 +366,45 @@ class RedisCacheManager:
         return f"{KEY_PREFIX}:relationships:connections:{workspace_id}:{account_id}:{resource_id}:{gen}:{query_hash}"
 
     @staticmethod
+    def build_intelligence_workspace_key(
+        workspace_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        ws_generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for workspace-level intelligence queries."""
+        gen = ws_generation if ws_generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:intelligence:workspace:{subscope}:{workspace_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_intelligence_account_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for account-level intelligence queries."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:intelligence:account:{subscope}:{workspace_id}:{account_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_intelligence_resource_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        resource_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for resource-level intelligence queries."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:intelligence:resource:{subscope}:{workspace_id}:{account_id}:{resource_id}:{gen}:{query_hash}"
+
+    @staticmethod
     def build_sync_status_key(
         workspace_id: uuid.UUID,
         account_id: uuid.UUID,
@@ -458,9 +497,10 @@ class RedisCacheManager:
         if not cli:
             return 0
 
-        # Match all keys containing :{workspace_id}:{account_id} and workspace relationship listings
+        # Match all keys containing :{workspace_id}:{account_id} and workspace relationship/intelligence listings
         account_pattern = f"{KEY_PREFIX}:*:{workspace_id}:{account_id}*"
         ws_rel_pattern = f"{KEY_PREFIX}:relationships:workspace:{workspace_id}:*"
+        ws_intel_pattern = f"{KEY_PREFIX}:intelligence:workspace:*:{workspace_id}:*"
         invalidated_count = 0
 
         try:
@@ -470,7 +510,8 @@ class RedisCacheManager:
                 if f":gen:{workspace_id}:{account_id}" not in k
             ]
             ws_keys = list(cli.scan_iter(match=ws_rel_pattern, count=100))
-            all_keys = list(set(keys + ws_keys))
+            ws_intel_keys = list(cli.scan_iter(match=ws_intel_pattern, count=100))
+            all_keys = list(set(keys + ws_keys + ws_intel_keys))
             if all_keys:
                 invalidated_count = cli.delete(*all_keys)
                 logger.info(

@@ -84,6 +84,9 @@ pytest backend/cloud-service/tests/test_observability.py -v
 # Run Resource Relationship Engine tests specifically (Phase 3C.1):
 pytest backend/cloud-service/tests/test_resource_relationships.py -v
 
+# Run Infrastructure Intelligence Engine tests specifically (Phase 3C.2):
+pytest backend/cloud-service/tests/test_infrastructure_intelligence.py -v
+
 # Measure coverage for Auth Service:
 pytest backend/auth-service/tests --cov=app --cov-report=term-missing
 
@@ -287,7 +290,46 @@ curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/connections?dir
   -H "Authorization: Bearer <jwt-token>"
 
 -------------------------------------------------------------------------------
-13. INTERACTIVE PORTALS & DOCUMENTATION URLS
+13. INFRASTRUCTURE INTELLIGENCE ENGINE APIs (PHASE 3C.2)
+-------------------------------------------------------------------------------
+# List persisted workspace insights (with optional filters):
+curl "http://localhost:8001/api/v1/cloud/intelligence/insights?workspace_id=<workspace-id>&status=active" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Get single insight detail:
+curl "http://localhost:8001/api/v1/cloud/intelligence/insights/<insight-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# List account insights & trigger manual intelligence analysis (Owner/Admin):
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/insights" \
+  -H "Authorization: Bearer <jwt-token>"
+curl -X POST "http://localhost:8001/api/v1/cloud/accounts/<account-id>/intelligence/analyze" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# List resource-specific insights:
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/insights" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Workspace, account, and bounded resource topology analysis:
+curl "http://localhost:8001/api/v1/cloud/intelligence/topology?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/topology" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/topology?depth=2&direction=all" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Orphan analysis, connectivity diagnostics, security group exposure, and blast radius:
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/orphans" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/connectivity" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/exposure" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/blast-radius?max_depth=3" \
+  -H "Authorization: Bearer <jwt-token>"
+
+-------------------------------------------------------------------------------
+14. INTERACTIVE PORTALS & DOCUMENTATION URLS
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs

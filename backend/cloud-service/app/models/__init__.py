@@ -6,12 +6,16 @@ from app.models.cloud_account import (
 from app.models.cloud_resource import (
     CloudResource,
     CloudResourceRelationship,
+    CloudInfrastructureInsight,
     CloudSyncJob,
     CloudWorkerHeartbeat,
     SyncStatus,
     SyncType,
     ResourceType,
     RelationshipType,
+    InsightCategory,
+    InsightSeverity,
+    InsightStatus,
 )
 
 __all__ = [
@@ -20,10 +24,14 @@ __all__ = [
     "CloudProvider",
     "CloudResource",
     "CloudResourceRelationship",
+    "CloudInfrastructureInsight",
     "CloudSyncJob",
     "CloudWorkerHeartbeat",
     "SyncStatus",
     "SyncType",
     "ResourceType",
     "RelationshipType",
+    "InsightCategory",
+    "InsightSeverity",
+    "InsightStatus",
 ]

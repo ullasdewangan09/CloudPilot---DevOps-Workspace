@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     Integer,
     String,
+    Text,
     Boolean,
     UniqueConstraint,
     Index,
@@ -52,6 +53,27 @@ class RelationshipType(str, enum.Enum):
     IN_SUBNET = "in_subnet"
     BELONGS_TO_VPC = "belongs_to_vpc"
     USES_SECURITY_GROUP = "uses_security_group"
+
+
+class InsightCategory(str, enum.Enum):
+    TOPOLOGY = "topology"
+    ORPHAN = "orphan"
+    CONNECTIVITY = "connectivity"
+    EXPOSURE = "exposure"
+    BLAST_RADIUS = "blast_radius"
+
+
+class InsightSeverity(str, enum.Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFORMATIONAL = "informational"
+
+
+class InsightStatus(str, enum.Enum):
+    ACTIVE = "active"
+    RESOLVED = "resolved"
 
 
 class _UserRef(Base):
@@ -558,6 +580,151 @@ class CloudResourceRelationship(Base):
     account = relationship(
         "CloudAccount",
         back_populates="resource_relationships",
+        passive_deletes=True,
+    )
+
+
+class CloudInfrastructureInsight(Base):
+    """
+    Persistent deterministic Infrastructure Intelligence Insight model (Phase 3C.2).
+    Stores evidence-backed operational, orphan, connectivity, topology, and exposure
+    findings derived strictly from persisted CloudResource & CloudResourceRelationship data.
+    Deduplicated via (cloud_account_id, insight_key).
+    """
+    __tablename__ = "cloud_infrastructure_insights"
+    __table_args__ = (
+        UniqueConstraint(
+            "cloud_account_id",
+            "insight_key",
+            name="uq_account_insight_key"
+        ),
+        ForeignKeyConstraint(
+            ["resource_id", "cloud_account_id", "workspace_id"],
+            ["cloud_resources.id", "cloud_resources.cloud_account_id", "cloud_resources.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_insight_resource_account_workspace"
+        ),
+        Index("ix_cloud_insights_workspace_status", "workspace_id", "status"),
+        Index("ix_cloud_insights_account_sev_status", "cloud_account_id", "severity", "status"),
+        Index("ix_cloud_insights_resource", "resource_id", "status"),
+        Index("ix_cloud_insights_category", "cloud_account_id", "category"),
+        {"extend_existing": True}
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    resource_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_resources.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True
+    )
+
+    insight_key = Column(
+        String(255),
+        nullable=False
+    )
+
+    category = Column(
+        String(50),
+        nullable=False,
+        index=True
+    )
+
+    severity = Column(
+        String(20),
+        nullable=False,
+        index=True
+    )
+
+    status = Column(
+        String(20),
+        nullable=False,
+        default=InsightStatus.ACTIVE.value,
+        index=True
+    )
+
+    title = Column(
+        String(255),
+        nullable=False
+    )
+
+    description = Column(
+        Text,
+        nullable=False
+    )
+
+    evidence = Column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}"
+    )
+
+    recommendation = Column(
+        Text,
+        nullable=False
+    )
+
+    first_detected_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    last_detected_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    resolved_at = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now()
+    )
+
+    resource = relationship(
+        "CloudResource",
+        foreign_keys=[resource_id],
+        primaryjoin="CloudInfrastructureInsight.resource_id == CloudResource.id",
+        passive_deletes=True,
+    )
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="insights",
         passive_deletes=True,
     )
 

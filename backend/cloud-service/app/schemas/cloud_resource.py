@@ -221,3 +221,180 @@ class ResourceConnectionsResponse(BaseModel):
     total: int
     page: int
     limit: int
+
+
+# ── Infrastructure Intelligence Schemas (Phase 3C.2) ─────────────────────────
+
+class InfrastructureInsightResponse(BaseModel):
+    id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    resource_id: Optional[uuid.UUID] = None
+    insight_key: str
+    category: str
+    severity: str
+    status: str
+    title: str
+    description: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    recommendation: str
+    first_detected_at: datetime
+    last_detected_at: datetime
+    resolved_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class InfrastructureInsightListResponse(BaseModel):
+    items: List[InfrastructureInsightResponse]
+    total: int
+    page: int
+    limit: int
+
+
+class TopologyEdgeSchema(BaseModel):
+    relationship_id: uuid.UUID
+    source_resource_id: uuid.UUID
+    target_resource_id: uuid.UUID
+    relationship_type: str
+
+
+class TopologyNodeSchema(BaseModel):
+    resource: ConnectedResourceNodeSchema
+    depth: int
+
+
+class ResourceTopologyResponse(BaseModel):
+    root_resource_id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    max_depth: int
+    direction: str
+    total_connected_resources: int
+    total_edges: int
+    nodes: List[TopologyNodeSchema] = Field(default_factory=list)
+    edges: List[TopologyEdgeSchema] = Field(default_factory=list)
+    dependency_summary: Dict[str, int] = Field(default_factory=dict)
+
+
+class AccountTopologySummaryResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    total_active_resources: int
+    total_relationships: int
+    connected_resources: int
+    isolated_resources: int
+    by_resource_type: Dict[str, int] = Field(default_factory=dict)
+    by_relationship_type: Dict[str, int] = Field(default_factory=dict)
+
+
+class WorkspaceTopologySummaryResponse(BaseModel):
+    workspace_id: uuid.UUID
+    total_accounts: int
+    total_active_resources: int
+    total_relationships: int
+    connected_resources: int
+    isolated_resources: int
+    by_resource_type: Dict[str, int] = Field(default_factory=dict)
+    by_relationship_type: Dict[str, int] = Field(default_factory=dict)
+    accounts: List[AccountTopologySummaryResponse] = Field(default_factory=list)
+
+
+class OrphanFindingSchema(BaseModel):
+    resource: ConnectedResourceNodeSchema
+    classification: str  # "missing_relationship" | "incomplete_discovery" | "dangling_reference" | "unsupported_relationship" | "standalone"
+    severity: str
+    expected_relationship: Optional[str] = None
+    missing_target_type: Optional[str] = None
+    reason: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    recommendation: str
+
+
+class OrphanAnalysisResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    total_resources_evaluated: int
+    missing_relationship_count: int
+    incomplete_discovery_count: int
+    dangling_reference_count: int
+    standalone_count: int
+    findings: List[OrphanFindingSchema] = Field(default_factory=list)
+
+
+class ConnectivityCheckSchema(BaseModel):
+    resource: ConnectedResourceNodeSchema
+    check_type: str
+    status: str  # "associated" | "missing_association" | "inconsistent" | "incomplete_discovery"
+    severity: str
+    description: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    recommendation: str
+
+
+class ConnectivityDiagnosticsResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    disclaimer: str
+    total_checks: int
+    healthy_associations: int
+    missing_associations: int
+    inconsistent_associations: int
+    incomplete_discovery_count: int
+    checks: List[ConnectivityCheckSchema] = Field(default_factory=list)
+
+
+class ExposureFindingSchema(BaseModel):
+    security_group: ConnectedResourceNodeSchema
+    finding_type: str
+    severity: str
+    title: str
+    description: str
+    rule_evidence: Dict[str, Any] = Field(default_factory=dict)
+    associated_resources: List[ConnectedResourceNodeSchema] = Field(default_factory=list)
+    reasoning: str
+    recommendation: str
+
+
+class ExposureAnalysisResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    disclaimer: str
+    total_security_groups_evaluated: int
+    total_findings: int
+    findings_by_severity: Dict[str, int] = Field(default_factory=dict)
+    findings: List[ExposureFindingSchema] = Field(default_factory=list)
+
+
+class BlastRadiusNodeSchema(BaseModel):
+    resource: ConnectedResourceNodeSchema
+    depth: int
+    impact_scope: str  # "direct" | "indirect"
+    via_relationship_types: List[str] = Field(default_factory=list)
+
+
+class BlastRadiusResponse(BaseModel):
+    root_resource: ConnectedResourceNodeSchema
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    max_depth: int
+    relationship_type_filter: Optional[str] = None
+    disclaimer: str
+    direct_impact_count: int
+    indirect_impact_count: int
+    total_potentially_affected: int
+    affected_by_resource_type: Dict[str, int] = Field(default_factory=dict)
+    affected_by_depth: Dict[str, int] = Field(default_factory=dict)
+    affected_resources: List[BlastRadiusNodeSchema] = Field(default_factory=list)
+
+
+class IntelligenceAnalysisRunResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    insights_created: int
+    insights_updated: int
+    insights_resolved: int
+    total_active_insights: int
+    analyzed_at: datetime

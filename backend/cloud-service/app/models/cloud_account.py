@@ -138,3 +138,10 @@ class CloudAccount(Base):
         cascade="all, delete-orphan",
         passive_deletes=True
     )
+
+    insights = relationship(
+        "CloudInfrastructureInsight",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
