@@ -14,6 +14,7 @@ from app.services.job_queue import JobQueueService
 from app.api.cloud_accounts import router as cloud_accounts_router
 from app.api.relationships import router as relationships_router
 from app.api.intelligence import router as intelligence_router
+from app.api.security import router as security_router
 
 # Initialize structured logging and database tables
 setup_logging()
@@ -195,4 +196,10 @@ app.include_router(
     intelligence_router,
     prefix="/api/v1/cloud",
     tags=["Infrastructure Intelligence"]
+)
+
+app.include_router(
+    security_router,
+    prefix="/api/v1/cloud",
+    tags=["Security Posture"]
 )

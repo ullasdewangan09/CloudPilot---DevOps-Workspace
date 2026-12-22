@@ -145,3 +145,10 @@ class CloudAccount(Base):
         cascade="all, delete-orphan",
         passive_deletes=True
     )
+
+    security_findings = relationship(
+        "CloudSecurityFinding",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )

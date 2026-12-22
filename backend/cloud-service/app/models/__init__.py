@@ -7,6 +7,7 @@ from app.models.cloud_resource import (
     CloudResource,
     CloudResourceRelationship,
     CloudInfrastructureInsight,
+    CloudSecurityFinding,
     CloudSyncJob,
     CloudWorkerHeartbeat,
     SyncStatus,
@@ -16,6 +17,8 @@ from app.models.cloud_resource import (
     InsightCategory,
     InsightSeverity,
     InsightStatus,
+    SecurityCategory,
+    SecurityClassification,
 )
 
 __all__ = [
@@ -25,6 +28,7 @@ __all__ = [
     "CloudResource",
     "CloudResourceRelationship",
     "CloudInfrastructureInsight",
+    "CloudSecurityFinding",
     "CloudSyncJob",
     "CloudWorkerHeartbeat",
     "SyncStatus",
@@ -34,4 +38,6 @@ __all__ = [
     "InsightCategory",
     "InsightSeverity",
     "InsightStatus",
+    "SecurityCategory",
+    "SecurityClassification",
 ]

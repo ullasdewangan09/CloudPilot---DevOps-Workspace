@@ -309,3 +309,54 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_cloud_insights_category
             ON cloud_infrastructure_insights (cloud_account_id, category);
         """))
+
+        # 7. cloud_security_findings table (Phase 3C.3)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS cloud_security_findings (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                resource_id UUID REFERENCES cloud_resources(id) ON DELETE CASCADE,
+                finding_key VARCHAR(255) NOT NULL,
+                rule_id VARCHAR(32) NOT NULL,
+                rule_version VARCHAR(20) NOT NULL DEFAULT '1.0.0',
+                category VARCHAR(50) NOT NULL,
+                classification VARCHAR(40) NOT NULL DEFAULT 'confirmed_misconfiguration',
+                severity VARCHAR(20) NOT NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'active',
+                title VARCHAR(255) NOT NULL,
+                description TEXT NOT NULL,
+                evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+                remediation TEXT NOT NULL,
+                first_detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                resolved_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_account_security_finding_key
+                    UNIQUE (cloud_account_id, finding_key),
+                CONSTRAINT fk_sec_finding_resource_account_workspace
+                    FOREIGN KEY (resource_id, cloud_account_id, workspace_id)
+                    REFERENCES cloud_resources(id, cloud_account_id, workspace_id) ON DELETE CASCADE
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sec_findings_workspace_status
+            ON cloud_security_findings (workspace_id, status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sec_findings_account_sev_status
+            ON cloud_security_findings (cloud_account_id, severity, status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sec_findings_rule
+            ON cloud_security_findings (cloud_account_id, rule_id);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sec_findings_category
+            ON cloud_security_findings (cloud_account_id, category);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cloud_sec_findings_resource
+            ON cloud_security_findings (resource_id, status);
+        """))

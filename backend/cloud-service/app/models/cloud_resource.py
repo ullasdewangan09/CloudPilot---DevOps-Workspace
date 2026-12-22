@@ -76,6 +76,20 @@ class InsightStatus(str, enum.Enum):
     RESOLVED = "resolved"
 
 
+class SecurityCategory(str, enum.Enum):
+    NETWORK_SECURITY = "network_security"
+    STORAGE_SECURITY = "storage_security"
+    DATABASE_SECURITY = "database_security"
+    COMPUTE_SECURITY = "compute_security"
+    CONFIGURATION_SECURITY = "configuration_security"
+
+
+class SecurityClassification(str, enum.Enum):
+    CONFIRMED_MISCONFIGURATION = "confirmed_misconfiguration"
+    POTENTIAL_RISK = "potential_risk"
+    INSUFFICIENT_DATA = "insufficient_data"
+
+
 class _UserRef(Base):
     """Read-only reference to shared users table for ORM foreign key resolution."""
     __tablename__ = "users"
@@ -725,6 +739,171 @@ class CloudInfrastructureInsight(Base):
     account = relationship(
         "CloudAccount",
         back_populates="insights",
+        passive_deletes=True,
+    )
+
+
+class CloudSecurityFinding(Base):
+    """
+    Persistent Cloud Security Posture Finding model (Phase 3C.3).
+    Stores deterministic, rule-versioned, evidence-backed security posture findings
+    strictly scoped to (cloud_account_id, workspace_id) and deduplicated via
+    (cloud_account_id, finding_key).
+    """
+    __tablename__ = "cloud_security_findings"
+    __table_args__ = (
+        UniqueConstraint(
+            "cloud_account_id",
+            "finding_key",
+            name="uq_account_security_finding_key"
+        ),
+        ForeignKeyConstraint(
+            ["resource_id", "cloud_account_id", "workspace_id"],
+            ["cloud_resources.id", "cloud_resources.cloud_account_id", "cloud_resources.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_sec_finding_resource_account_workspace"
+        ),
+        Index("ix_cloud_sec_findings_workspace_status", "workspace_id", "status"),
+        Index("ix_cloud_sec_findings_account_sev_status", "cloud_account_id", "severity", "status"),
+        Index("ix_cloud_sec_findings_rule", "cloud_account_id", "rule_id"),
+        Index("ix_cloud_sec_findings_category", "cloud_account_id", "category"),
+        Index("ix_cloud_sec_findings_resource", "resource_id", "status"),
+        {"extend_existing": True}
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    resource_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_resources.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True
+    )
+
+    finding_key = Column(
+        String(255),
+        nullable=False
+    )
+
+    rule_id = Column(
+        String(32),
+        nullable=False,
+        index=True
+    )
+
+    rule_version = Column(
+        String(20),
+        nullable=False,
+        default="1.0.0"
+    )
+
+    category = Column(
+        String(50),
+        nullable=False,
+        index=True
+    )
+
+    classification = Column(
+        String(40),
+        nullable=False,
+        default=SecurityClassification.CONFIRMED_MISCONFIGURATION.value,
+        index=True
+    )
+
+    severity = Column(
+        String(20),
+        nullable=False,
+        index=True
+    )
+
+    status = Column(
+        String(20),
+        nullable=False,
+        default=InsightStatus.ACTIVE.value,
+        index=True
+    )
+
+    title = Column(
+        String(255),
+        nullable=False
+    )
+
+    description = Column(
+        Text,
+        nullable=False
+    )
+
+    evidence = Column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}"
+    )
+
+    remediation = Column(
+        Text,
+        nullable=False
+    )
+
+    first_detected_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    last_detected_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    resolved_at = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now()
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now()
+    )
+
+    resource = relationship(
+        "CloudResource",
+        foreign_keys=[resource_id],
+        primaryjoin="CloudSecurityFinding.resource_id == CloudResource.id",
+        passive_deletes=True,
+    )
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="security_findings",
         passive_deletes=True,
     )
 

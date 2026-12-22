@@ -87,6 +87,9 @@ pytest backend/cloud-service/tests/test_resource_relationships.py -v
 # Run Infrastructure Intelligence Engine tests specifically (Phase 3C.2):
 pytest backend/cloud-service/tests/test_infrastructure_intelligence.py -v
 
+# Run Cloud Security Posture Analysis tests specifically (Phase 3C.3):
+pytest backend/cloud-service/tests/test_security_posture.py -v
+
 # Measure coverage for Auth Service:
 pytest backend/auth-service/tests --cov=app --cov-report=term-missing
 
@@ -329,7 +332,36 @@ curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/blast-radius?ma
   -H "Authorization: Bearer <jwt-token>"
 
 -------------------------------------------------------------------------------
-14. INTERACTIVE PORTALS & DOCUMENTATION URLS
+14. CLOUD SECURITY POSTURE ANALYSIS APIs (PHASE 3C.3)
+-------------------------------------------------------------------------------
+# List deterministic security rules & minimum IAM permission catalog:
+curl "http://localhost:8001/api/v1/cloud/security/rules" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# List workspace security findings (supports rule_id, category, severity, classification, status):
+curl "http://localhost:8001/api/v1/cloud/security/findings?workspace_id=<workspace-id>&status=active" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Get single finding detail & workspace security posture summary:
+curl "http://localhost:8001/api/v1/cloud/security/findings/<finding-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/security/summary?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Account security posture summary, findings, and manual re-assessment (Owner/Admin):
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/security/summary" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/security/findings" \
+  -H "Authorization: Bearer <jwt-token>"
+curl -X POST "http://localhost:8001/api/v1/cloud/accounts/<account-id>/security/analyze" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Resource-specific security findings:
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/security/findings" \
+  -H "Authorization: Bearer <jwt-token>"
+
+-------------------------------------------------------------------------------
+15. INTERACTIVE PORTALS & DOCUMENTATION URLS
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs

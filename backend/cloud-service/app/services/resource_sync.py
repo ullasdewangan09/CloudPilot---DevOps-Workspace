@@ -49,6 +49,7 @@ from app.providers.aws.vpc import VPCDiscovery
 from app.providers.aws.rds import RDSDiscovery
 from app.services.relationship_engine import RelationshipEngine
 from app.services.intelligence import InfrastructureAnalyzer
+from app.services.security import SecurityAnalyzer
 from app.core.logging import get_logger, correlation_id_ctx, request_id_ctx
 from app.core.metrics import metrics_registry
 
@@ -709,9 +710,10 @@ class ResourceSyncEngine:
             summary_by_service[svc]["deleted"] += deleted_count
             completed_scope_keys.add((scope.resource_type, scope.region))
 
-        # 3. Synchronize Resource Relationships & Infrastructure Intelligence within the same fenced transaction
+        # 3. Synchronize Resource Relationships, Intelligence & Security Posture within the same fenced transaction
         relationship_stats = {"created": 0, "deleted": 0, "total_active": 0}
         intelligence_stats = {"created": 0, "updated": 0, "resolved": 0, "total_active": 0}
+        security_stats = {"created": 0, "updated": 0, "resolved": 0, "total_active": 0}
         lease_check_cb = (
             (lambda: self._verify_lease_ownership(job.id))
             if (self.worker_id and self.lease_token)
@@ -726,6 +728,14 @@ class ResourceSyncEngine:
                 verify_lease_fn=lease_check_cb,
             )
             intelligence_stats = InfrastructureAnalyzer.analyze_account(
+                db=self.db,
+                account=account,
+                timestamp=now_utc,
+                failed_scopes=failed_scope_keys,
+                extra_completed_sync_types={job.sync_type} if failed_scopes == 0 else None,
+                verify_lease_fn=lease_check_cb,
+            )
+            security_stats = SecurityAnalyzer.analyze_account(
                 db=self.db,
                 account=account,
                 timestamp=now_utc,
@@ -762,6 +772,12 @@ class ResourceSyncEngine:
             "by_service": summary_by_service,
             "relationships": relationship_stats,
             "intelligence": intelligence_stats,
+            "security": {
+                "created": security_stats.get("created", 0),
+                "updated": security_stats.get("updated", 0),
+                "resolved": security_stats.get("resolved", 0),
+                "total_active": security_stats.get("total_active", 0),
+            },
         }
 
         # Update Job Record with atomic fencing verification

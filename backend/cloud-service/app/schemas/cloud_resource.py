@@ -398,3 +398,117 @@ class IntelligenceAnalysisRunResponse(BaseModel):
     insights_resolved: int
     total_active_insights: int
     analyzed_at: datetime
+
+
+# ── Cloud Security Posture Schemas (Phase 3C.3) ──────────────────────────────
+
+class SecurityRuleMetadataSchema(BaseModel):
+    rule_id: str
+    rule_version: str
+    name: str
+    description: str
+    category: str
+    default_severity: str
+    affected_resource_types: List[str] = Field(default_factory=list)
+    required_metadata: List[str] = Field(default_factory=list)
+    evaluation_mode: str  # "supported" | "conditional_on_metadata"
+    required_aws_permissions: List[str] = Field(default_factory=list)
+
+
+class UnsupportedSecurityCheckSchema(BaseModel):
+    rule_id: str
+    rule_version: str
+    name: str
+    category: str
+    affected_resource_type: str
+    affected_resource_count: int
+    reason: str
+    required_aws_permissions: List[str] = Field(default_factory=list)
+
+
+class SecurityFindingResponse(BaseModel):
+    id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    resource_id: Optional[uuid.UUID] = None
+    finding_key: str
+    rule_id: str
+    rule_version: str
+    category: str
+    classification: str
+    severity: str
+    status: str
+    title: str
+    description: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    remediation: str
+    first_detected_at: datetime
+    last_detected_at: datetime
+    resolved_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class SecurityFindingListResponse(BaseModel):
+    items: List[SecurityFindingResponse]
+    total: int
+    page: int
+    limit: int
+
+
+class AccountSecuritySummaryResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    total_evaluated_resources: int
+    total_active_findings: int
+    total_resolved_findings: int
+    confirmed_misconfigurations: int
+    potential_risks: int
+    insufficient_data_count: int
+    by_severity: Dict[str, int] = Field(default_factory=dict)
+    by_category: Dict[str, int] = Field(default_factory=dict)
+    by_rule_id: Dict[str, int] = Field(default_factory=dict)
+    posture_index: Optional[float] = None
+    scoring_methodology: str
+    disclaimer: str
+    unsupported_checks: List[UnsupportedSecurityCheckSchema] = Field(default_factory=list)
+    last_assessed_at: Optional[datetime] = None
+
+
+class WorkspaceSecuritySummaryResponse(BaseModel):
+    workspace_id: uuid.UUID
+    total_accounts: int
+    total_evaluated_resources: int
+    total_active_findings: int
+    total_resolved_findings: int
+    confirmed_misconfigurations: int
+    potential_risks: int
+    insufficient_data_count: int
+    by_severity: Dict[str, int] = Field(default_factory=dict)
+    by_category: Dict[str, int] = Field(default_factory=dict)
+    posture_index: Optional[float] = None
+    scoring_methodology: str
+    disclaimer: str
+    accounts: List[AccountSecuritySummaryResponse] = Field(default_factory=list)
+
+
+class SecurityAssessmentRunResponse(BaseModel):
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    findings_created: int
+    findings_updated: int
+    findings_resolved: int
+    total_active_findings: int
+    confirmed_misconfigurations: int
+    potential_risks: int
+    insufficient_data_count: int
+    unsupported_checks: List[UnsupportedSecurityCheckSchema] = Field(default_factory=list)
+    assessed_at: datetime
+
+
+class SecurityRuleCatalogResponse(BaseModel):
+    total_rules: int
+    disclaimer: str
+    rules: List[SecurityRuleMetadataSchema] = Field(default_factory=list)

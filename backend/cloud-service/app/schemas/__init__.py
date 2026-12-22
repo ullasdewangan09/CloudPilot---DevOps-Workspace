@@ -32,6 +32,14 @@ from app.schemas.cloud_resource import (
     ExposureAnalysisResponse,
     BlastRadiusResponse,
     IntelligenceAnalysisRunResponse,
+    SecurityRuleMetadataSchema,
+    UnsupportedSecurityCheckSchema,
+    SecurityFindingResponse,
+    SecurityFindingListResponse,
+    AccountSecuritySummaryResponse,
+    WorkspaceSecuritySummaryResponse,
+    SecurityAssessmentRunResponse,
+    SecurityRuleCatalogResponse,
 )
 
 __all__ = [
@@ -66,4 +74,12 @@ __all__ = [
     "ExposureAnalysisResponse",
     "BlastRadiusResponse",
     "IntelligenceAnalysisRunResponse",
+    "SecurityRuleMetadataSchema",
+    "UnsupportedSecurityCheckSchema",
+    "SecurityFindingResponse",
+    "SecurityFindingListResponse",
+    "AccountSecuritySummaryResponse",
+    "WorkspaceSecuritySummaryResponse",
+    "SecurityAssessmentRunResponse",
+    "SecurityRuleCatalogResponse",
 ]
