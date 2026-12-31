@@ -31,6 +31,7 @@ from app.providers.aws.ec2 import EC2Discovery
 from app.providers.aws.s3 import S3Discovery
 from app.providers.aws.vpc import VPCDiscovery
 from app.providers.aws.rds import RDSDiscovery
+from app.providers.aws.cost_explorer import CostExplorerIngestionClient, CostIngestionResult
 
 
 class AWSProvider(BaseCloudProvider):
@@ -135,4 +136,6 @@ __all__ = [
     "S3Discovery",
     "VPCDiscovery",
     "RDSDiscovery",
+    "CostExplorerIngestionClient",
+    "CostIngestionResult",
 ]

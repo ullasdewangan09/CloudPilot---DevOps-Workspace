@@ -8,6 +8,9 @@ from app.models.cloud_resource import (
     CloudResourceRelationship,
     CloudInfrastructureInsight,
     CloudSecurityFinding,
+    CloudCostRecord,
+    CostSyncJob,
+    Budget,
     CloudSyncJob,
     CloudWorkerHeartbeat,
     SyncStatus,
@@ -19,6 +22,9 @@ from app.models.cloud_resource import (
     InsightStatus,
     SecurityCategory,
     SecurityClassification,
+    CostGranularity,
+    BudgetPeriod,
+    BudgetStatus,
 )
 
 __all__ = [
@@ -29,6 +35,9 @@ __all__ = [
     "CloudResourceRelationship",
     "CloudInfrastructureInsight",
     "CloudSecurityFinding",
+    "CloudCostRecord",
+    "CostSyncJob",
+    "Budget",
     "CloudSyncJob",
     "CloudWorkerHeartbeat",
     "SyncStatus",
@@ -40,4 +49,7 @@ __all__ = [
     "InsightStatus",
     "SecurityCategory",
     "SecurityClassification",
+    "CostGranularity",
+    "BudgetPeriod",
+    "BudgetStatus",
 ]

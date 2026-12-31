@@ -360,3 +360,114 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_cloud_sec_findings_resource
             ON cloud_security_findings (resource_id, status);
         """))
+
+        # 8. cloud_cost_records table (Phase 3C.4)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS cloud_cost_records (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                billing_period_start DATE NOT NULL,
+                billing_period_end DATE NOT NULL,
+                usage_date DATE NOT NULL,
+                granularity VARCHAR(20) NOT NULL DEFAULT 'DAILY',
+                service VARCHAR(255) NOT NULL,
+                region VARCHAR(64) NOT NULL DEFAULT 'unattributed',
+                usage_type VARCHAR(255) NOT NULL DEFAULT 'ALL',
+                currency VARCHAR(10) NOT NULL DEFAULT 'USD',
+                unblended_cost NUMERIC(18, 6) NOT NULL,
+                amortized_cost NUMERIC(18, 6),
+                estimated BOOLEAN NOT NULL DEFAULT FALSE,
+                source VARCHAR(50) NOT NULL DEFAULT 'aws_cost_explorer',
+                ingestion_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_cost_record_identity
+                    UNIQUE (cloud_account_id, usage_date, granularity, service, region, usage_type, currency)
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cost_records_ws_date
+            ON cloud_cost_records (workspace_id, usage_date);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cost_records_acct_date
+            ON cloud_cost_records (cloud_account_id, usage_date);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cost_records_acct_service_date
+            ON cloud_cost_records (cloud_account_id, service, usage_date);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cost_records_acct_currency
+            ON cloud_cost_records (cloud_account_id, currency);
+        """))
+
+        # 9. cost_sync_jobs table (Phase 3C.4)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS cost_sync_jobs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                triggered_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                status VARCHAR(30) NOT NULL DEFAULT 'pending',
+                start_date DATE NOT NULL,
+                end_date DATE NOT NULL,
+                granularity VARCHAR(20) NOT NULL DEFAULT 'DAILY',
+                records_ingested INTEGER NOT NULL DEFAULT 0,
+                missing_dates JSONB NOT NULL DEFAULT '[]'::jsonb,
+                summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+                error_details JSONB NOT NULL DEFAULT '[]'::jsonb,
+                worker_id VARCHAR(100),
+                lease_token VARCHAR(100),
+                correlation_id VARCHAR(100),
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                heartbeat_at TIMESTAMPTZ,
+                next_retry_at TIMESTAMPTZ,
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                completed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cost_sync_jobs_acct_started
+            ON cost_sync_jobs (cloud_account_id, started_at DESC);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_cost_sync_jobs_pending
+            ON cost_sync_jobs (status, next_retry_at);
+        """))
+
+        # 10. budgets table (Phase 3C.4)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS budgets (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                cloud_account_id UUID REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                budget_name VARCHAR(150) NOT NULL,
+                amount NUMERIC(18, 6) NOT NULL,
+                currency VARCHAR(10) NOT NULL DEFAULT 'USD',
+                period VARCHAR(20) NOT NULL DEFAULT 'monthly',
+                threshold_percent NUMERIC(5, 2) NOT NULL DEFAULT 80.00,
+                critical_threshold_percent NUMERIC(5, 2) NOT NULL DEFAULT 95.00,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT ck_budgets_amount_positive CHECK (amount > 0),
+                CONSTRAINT ck_budgets_threshold_range CHECK (threshold_percent > 0 AND threshold_percent <= 100),
+                CONSTRAINT ck_budgets_critical_threshold_range CHECK (
+                    critical_threshold_percent >= threshold_percent AND critical_threshold_percent <= 100
+                )
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_budgets_workspace_enabled
+            ON budgets (workspace_id, enabled);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_budgets_account_enabled
+            ON budgets (cloud_account_id, enabled);
+        """))

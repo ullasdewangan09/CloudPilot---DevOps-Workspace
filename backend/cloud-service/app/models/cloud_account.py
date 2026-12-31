@@ -152,3 +152,24 @@ class CloudAccount(Base):
         cascade="all, delete-orphan",
         passive_deletes=True
     )
+
+    cost_records = relationship(
+        "CloudCostRecord",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
+
+    cost_sync_jobs = relationship(
+        "CostSyncJob",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
+
+    budgets = relationship(
+        "Budget",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )

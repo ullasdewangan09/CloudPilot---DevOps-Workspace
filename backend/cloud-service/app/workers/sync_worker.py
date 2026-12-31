@@ -38,8 +38,13 @@ from app.core.logging import (
     reset_correlation_context,
     clear_correlation_context,
 )
-from app.models.cloud_resource import CloudSyncJob, SyncStatus
+from app.models.cloud_resource import CloudSyncJob, CostSyncJob, SyncStatus
 from app.services.job_queue import JobQueueService
+from app.services.finops.ingestion import (
+    CostIngestionEngine,
+    CostSyncJobQueue,
+    RecoverableCostSyncError,
+)
 from app.services.resource_sync import (
     ResourceSyncEngine,
     RecoverableSyncError,
@@ -366,6 +371,101 @@ class CloudSyncWorker:
 
         return None
 
+    def _cost_heartbeat_ticker(self, job_id: uuid.UUID, lease_token: Optional[str] = None) -> None:
+        while not self._heartbeat_stop.is_set() and not self._stop_requested.is_set():
+            self._heartbeat_stop.wait(self.heartbeat_interval)
+            if self._heartbeat_stop.is_set():
+                break
+            try:
+                db = self.session_factory()
+                try:
+                    CostSyncJobQueue.update_heartbeat(
+                        db=db,
+                        job_id=job_id,
+                        worker_id=self.worker_id,
+                        lease_token=lease_token,
+                    )
+                finally:
+                    db.close()
+            except Exception as exc:
+                logger.warning(f"Error pulsing heartbeat for cost job {job_id}: {exc}")
+
+    def _execute_cost_job(self, claimed_job: CostSyncJob) -> Optional[CostSyncJob]:
+        job_id = claimed_job.id
+        lease_token = claimed_job.lease_token
+        correlation_id = claimed_job.correlation_id
+
+        with self._current_job_lock:
+            self._current_job_id = job_id
+
+        db = self.session_factory()
+        ctx_tokens = set_correlation_context(
+            correlation_id=correlation_id,
+            job_id=str(job_id),
+            workspace_id=str(claimed_job.workspace_id),
+            cloud_account_id=str(claimed_job.cloud_account_id),
+            worker_id=self.worker_id,
+        )
+
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._cost_heartbeat_ticker,
+            args=(job_id, lease_token),
+            daemon=True,
+            name=f"cost-heartbeat-{job_id}",
+        )
+        self._heartbeat_thread.start()
+
+        try:
+            engine = CostIngestionEngine(db, worker_id=self.worker_id, lease_token=lease_token)
+            result_job = engine.execute_cost_sync(job_id=job_id, raise_on_recoverable=True)
+            if result_job:
+                db.refresh(result_job)
+                db.expunge(result_job)
+            return result_job
+        except LeaseLostError as lease_exc:
+            logger.warning(f"Worker '{self.worker_id}' lost lease for cost job {job_id}: {lease_exc}")
+            return None
+        except RecoverableCostSyncError as rec_exc:
+            retry_db = self.session_factory()
+            try:
+                retry_job = CostSyncJobQueue.schedule_retry(
+                    db=retry_db,
+                    job_id=job_id,
+                    error_message=str(rec_exc),
+                    code="TRANSIENT_COST_ERROR",
+                    worker_id=self.worker_id,
+                    lease_token=lease_token,
+                )
+                if retry_job:
+                    retry_db.refresh(retry_job)
+                    retry_db.expunge(retry_job)
+                return retry_job
+            finally:
+                retry_db.close()
+        except Exception as exc:
+            logger.exception(f"Fatal error during cost job {job_id}: {exc}")
+            return None
+        finally:
+            self._stop_heartbeat()
+            db.close()
+            reset_correlation_context(ctx_tokens)
+            with self._current_job_lock:
+                self._current_job_id = None
+
+    def run_once_cost(self) -> Optional[CostSyncJob]:
+        """Performs one cost ingestion poll/recovery cycle without blocking resource sync."""
+        db = self.session_factory()
+        try:
+            CostSyncJobQueue.recover_abandoned_jobs(db=db, lease_seconds=self.lease_seconds)
+            claimed_cost = CostSyncJobQueue.claim_next_job(db=db, worker_id=self.worker_id)
+        finally:
+            db.close()
+
+        if claimed_cost:
+            return self._execute_cost_job(claimed_cost)
+        return None
+
     def run(self) -> None:
         """
         Main worker execution loop. Continuously polls and processes jobs
@@ -386,6 +486,10 @@ class CloudSyncWorker:
         while self.is_running:
             try:
                 job = self.run_once()
+                if not job and self.is_running:
+                    cost_job = self.run_once_cost()
+                    if cost_job:
+                        continue
                 if not job and self.is_running:
                     # Sleep in small slices so shutdown signals break immediately
                     slices = max(1, int(self.poll_interval / 0.2))

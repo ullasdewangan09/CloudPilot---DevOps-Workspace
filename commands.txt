@@ -90,6 +90,9 @@ pytest backend/cloud-service/tests/test_infrastructure_intelligence.py -v
 # Run Cloud Security Posture Analysis tests specifically (Phase 3C.3):
 pytest backend/cloud-service/tests/test_security_posture.py -v
 
+# Run Cloud Cost Intelligence & FinOps tests specifically (Phase 3C.4):
+pytest backend/cloud-service/tests/test_finops.py -v
+
 # Measure coverage for Auth Service:
 pytest backend/auth-service/tests --cov=app --cov-report=term-missing
 
@@ -361,7 +364,44 @@ curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/security/findin
   -H "Authorization: Bearer <jwt-token>"
 
 -------------------------------------------------------------------------------
-15. INTERACTIVE PORTALS & DOCUMENTATION URLS
+15. CLOUD COST INTELLIGENCE & FINOPS APIs (PHASE 3C.4)
+-------------------------------------------------------------------------------
+# Queue durable AWS Cost Explorer ingestion job (Owner/Admin -> HTTP 202 Accepted):
+curl -X POST "http://localhost:8001/api/v1/cloud/accounts/<account-id>/costs/sync" \
+  -H "Authorization: Bearer <jwt-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"start_date": "2026-12-01", "end_date": "2026-12-31", "granularity": "DAILY"}'
+
+# Inspect cost ingestion job status:
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/costs/sync/jobs" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Cost summaries, daily/monthly spending, service breakdown, trends, anomalies & recommendations:
+curl "http://localhost:8001/api/v1/cloud/costs/summary?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/costs/daily?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/costs/monthly?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/costs/services?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/costs/trends?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/costs/anomalies?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/costs/recommendations?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# CloudPilot Internal Budget CRUD & Evaluation:
+curl -X POST "http://localhost:8001/api/v1/cloud/budgets" \
+  -H "Authorization: Bearer <jwt-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"workspace_id": "<workspace-id>", "budget_name": "Monthly AWS Cap", "amount": "500.00", "currency": "USD"}'
+curl "http://localhost:8001/api/v1/cloud/budgets?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+-------------------------------------------------------------------------------
+16. INTERACTIVE PORTALS & DOCUMENTATION URLS
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs

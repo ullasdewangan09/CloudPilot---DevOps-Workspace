@@ -192,6 +192,8 @@ class MetricsRegistry:
         operation = "other"
         if "/security" in path:
             operation = "security"
+        elif "/costs" in path or "/budgets" in path:
+            operation = "finops"
         elif any(seg in path for seg in ("/intelligence", "/insights", "/topology", "/orphans", "/connectivity", "/exposure", "/blast-radius")):
             operation = "intelligence"
         elif "/cloud/accounts" in path:

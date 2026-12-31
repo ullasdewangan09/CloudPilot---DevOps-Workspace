@@ -54,3 +54,27 @@ The following rules are **registered in CloudPilot as `conditional_on_metadata`*
 - `s3:GetBucketPublicAccessBlock` (`STR-003`): Required only if future S3 discovery is extended to retrieve Block Public Access settings (`BlockPublicAcls`, `IgnorePublicAcls`, `BlockPublicPolicy`, `RestrictPublicBuckets`).
 - `s3:GetBucketPolicyStatus` (`STR-004`): Required only if future S3 discovery is extended to inspect `PolicyStatus.IsPublic`.
 - **EC2 IMDSv2 (`CMP-004`)**: Uses `MetadataOptions.HttpTokens` already returned by `ec2:DescribeInstances` (requires zero new IAM permissions once normalized in `ResourceNormalizer.normalize_ec2_instance`).
+
+---
+
+## 3. Cloud Cost Intelligence & FinOps Permissions (Phase 3C.4)
+
+To enable historical AWS Cost Explorer billing ingestion without deploying S3 CUR buckets or Athena pipelines, grant the following single least-privilege read action on the target account (or AWS Organizations management/delegated payer account where applicable):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CloudPilotFinOpsCostExplorerReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "ce:GetCostAndUsage"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+- `ce:GetCostAndUsage`: Queries daily and monthly unblended/amortized spending grouped by `SERVICE` and `REGION` from the global `us-east-1` Cost Explorer endpoint. CloudPilot never modifies AWS Budgets or mutates billing/compute resources, and only requests Cost Explorer data when a workspace Owner/Admin triggers `POST /api/v1/cloud/accounts/{account_id}/costs/sync`.

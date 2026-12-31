@@ -444,6 +444,31 @@ class RedisCacheManager:
         return f"{KEY_PREFIX}:security:resource:{subscope}:{workspace_id}:{account_id}:{resource_id}:{gen}:{query_hash}"
 
     @staticmethod
+    def build_finops_workspace_key(
+        workspace_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        ws_generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for workspace-level FinOps queries."""
+        gen = ws_generation if ws_generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:finops:workspace:{subscope}:{workspace_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_finops_account_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for account-level FinOps queries."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:finops:account:{subscope}:{workspace_id}:{account_id}:{gen}:{query_hash}"
+
+    @staticmethod
     def build_sync_status_key(
         workspace_id: uuid.UUID,
         account_id: uuid.UUID,
@@ -541,6 +566,7 @@ class RedisCacheManager:
         ws_rel_pattern = f"{KEY_PREFIX}:relationships:workspace:{workspace_id}:*"
         ws_intel_pattern = f"{KEY_PREFIX}:intelligence:workspace:*:{workspace_id}:*"
         ws_sec_pattern = f"{KEY_PREFIX}:security:workspace:*:{workspace_id}:*"
+        ws_fin_pattern = f"{KEY_PREFIX}:finops:workspace:*:{workspace_id}:*"
         invalidated_count = 0
 
         try:
@@ -552,7 +578,8 @@ class RedisCacheManager:
             ws_keys = list(cli.scan_iter(match=ws_rel_pattern, count=100))
             ws_intel_keys = list(cli.scan_iter(match=ws_intel_pattern, count=100))
             ws_sec_keys = list(cli.scan_iter(match=ws_sec_pattern, count=100))
-            all_keys = list(set(keys + ws_keys + ws_intel_keys + ws_sec_keys))
+            ws_fin_keys = list(cli.scan_iter(match=ws_fin_pattern, count=100))
+            all_keys = list(set(keys + ws_keys + ws_intel_keys + ws_sec_keys + ws_fin_keys))
             if all_keys:
                 invalidated_count = cli.delete(*all_keys)
                 logger.info(
@@ -565,6 +592,25 @@ class RedisCacheManager:
                 f"Failed to invalidate cache for account {account_id} in workspace {workspace_id}: {exc}. "
                 "PostgreSQL remains authoritative."
             )
+            return 0
+
+    def invalidate_workspace_finops_cache(self, workspace_id: uuid.UUID) -> int:
+        """
+        Invalidates FinOps caches across an entire workspace (used when workspace-level
+        budgets are created, updated, or deleted).
+        """
+        self.bump_workspace_generation(workspace_id)
+        cli = self.client
+        if not cli:
+            return 0
+        pattern = f"{KEY_PREFIX}:finops:workspace:*:{workspace_id}:*"
+        try:
+            keys = list(cli.scan_iter(match=pattern, count=100))
+            if keys:
+                return int(cli.delete(*keys) or 0)
+            return 0
+        except Exception as exc:
+            logger.warning(f"Failed to invalidate FinOps workspace cache for {workspace_id}: {exc}")
             return 0
 
 

@@ -2,11 +2,13 @@ import enum
 import uuid
 from sqlalchemy import (
     Column,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     CheckConstraint,
     Integer,
+    Numeric,
     String,
     Text,
     Boolean,
@@ -88,6 +90,24 @@ class SecurityClassification(str, enum.Enum):
     CONFIRMED_MISCONFIGURATION = "confirmed_misconfiguration"
     POTENTIAL_RISK = "potential_risk"
     INSUFFICIENT_DATA = "insufficient_data"
+
+
+class CostGranularity(str, enum.Enum):
+    DAILY = "DAILY"
+    MONTHLY = "MONTHLY"
+
+
+class BudgetPeriod(str, enum.Enum):
+    MONTHLY = "monthly"
+
+
+class BudgetStatus(str, enum.Enum):
+    NORMAL = "normal"
+    WARNING = "warning"
+    CRITICAL = "critical"
+    EXCEEDED = "exceeded"
+    DISABLED = "disabled"
+    CURRENCY_MISMATCH = "currency_mismatch"
 
 
 class _UserRef(Base):
@@ -904,6 +924,278 @@ class CloudSecurityFinding(Base):
     account = relationship(
         "CloudAccount",
         back_populates="security_findings",
+        passive_deletes=True,
+    )
+
+
+class CloudCostRecord(Base):
+    """
+    Normalized AWS Billing & Cost Explorer Record (Phase 3C.4).
+    Stores exact decimal spending sourced directly from AWS Cost Explorer without
+    fabricated pricing or artificial resource-level cost splitting.
+    Deduplicated via (cloud_account_id, usage_date, granularity, service, region, usage_type, currency).
+    """
+    __tablename__ = "cloud_cost_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "cloud_account_id",
+            "usage_date",
+            "granularity",
+            "service",
+            "region",
+            "usage_type",
+            "currency",
+            name="uq_cost_record_identity",
+        ),
+        Index("ix_cost_records_ws_date", "workspace_id", "usage_date"),
+        Index("ix_cost_records_acct_date", "cloud_account_id", "usage_date"),
+        Index("ix_cost_records_acct_service_date", "cloud_account_id", "service", "usage_date"),
+        Index("ix_cost_records_acct_currency", "cloud_account_id", "currency"),
+        {"extend_existing": True},
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True,
+    )
+
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    billing_period_start = Column(Date, nullable=False)
+    billing_period_end = Column(Date, nullable=False)
+    usage_date = Column(Date, nullable=False, index=True)
+    granularity = Column(String(20), nullable=False, default=CostGranularity.DAILY.value)
+    service = Column(String(255), nullable=False, index=True)
+    region = Column(String(64), nullable=False, default="unattributed")
+    usage_type = Column(String(255), nullable=False, default="ALL")
+    currency = Column(String(10), nullable=False, default="USD")
+
+    unblended_cost = Column(Numeric(18, 6), nullable=False)
+    amortized_cost = Column(Numeric(18, 6), nullable=True)
+    estimated = Column(Boolean, nullable=False, default=False)
+    source = Column(String(50), nullable=False, default="aws_cost_explorer")
+
+    ingestion_timestamp = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="cost_records",
+        passive_deletes=True,
+    )
+
+
+class CostSyncJob(Base):
+    """
+    Durable PostgreSQL-backed Cost Ingestion Job model (Phase 3C.4).
+    Decoupled from CloudSyncJob resource syncs so cost ingestion never blocks
+    infrastructure resource discovery while preserving lease fencing and retries.
+    """
+    __tablename__ = "cost_sync_jobs"
+    __table_args__ = (
+        Index("ix_cost_sync_jobs_acct_started", "cloud_account_id", "started_at"),
+        Index("ix_cost_sync_jobs_pending", "status", "next_retry_at"),
+        {"extend_existing": True},
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True,
+    )
+
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    triggered_by_user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    status = Column(
+        String(30),
+        nullable=False,
+        default=SyncStatus.PENDING.value,
+        index=True,
+    )
+
+    start_date = Column(Date, nullable=False)
+    end_date = Column(Date, nullable=False)
+    granularity = Column(String(20), nullable=False, default=CostGranularity.DAILY.value)
+
+    records_ingested = Column(Integer, nullable=False, default=0)
+
+    missing_dates = Column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+
+    summary = Column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
+
+    error_details = Column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default="[]",
+    )
+
+    worker_id = Column(String(100), nullable=True, index=True)
+    lease_token = Column(String(100), nullable=True, index=True)
+    correlation_id = Column(String(100), nullable=True, index=True)
+    retry_count = Column(Integer, nullable=False, default=0)
+    max_retries = Column(Integer, nullable=False, default=3)
+    heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    next_retry_at = Column(DateTime(timezone=True), nullable=True)
+
+    started_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="cost_sync_jobs",
+        passive_deletes=True,
+    )
+
+
+class Budget(Base):
+    """
+    CloudPilot Internal Budget Definition model (Phase 3C.4).
+    Supports workspace-wide (cloud_account_id=None) or account-scoped monthly
+    budgets with configurable warning and critical thresholds.
+    """
+    __tablename__ = "budgets"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_budgets_amount_positive"),
+        CheckConstraint("threshold_percent > 0 AND threshold_percent <= 100", name="ck_budgets_threshold_range"),
+        CheckConstraint(
+            "critical_threshold_percent >= threshold_percent AND critical_threshold_percent <= 100",
+            name="ck_budgets_critical_threshold_range",
+        ),
+        Index("ix_budgets_workspace_enabled", "workspace_id", "enabled"),
+        Index("ix_budgets_account_enabled", "cloud_account_id", "enabled"),
+        {"extend_existing": True},
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True,
+    )
+
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+
+    created_by_user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    budget_name = Column(String(150), nullable=False)
+    amount = Column(Numeric(18, 6), nullable=False)
+    currency = Column(String(10), nullable=False, default="USD")
+    period = Column(String(20), nullable=False, default=BudgetPeriod.MONTHLY.value)
+    threshold_percent = Column(Numeric(5, 2), nullable=False, default=80.00)
+    critical_threshold_percent = Column(Numeric(5, 2), nullable=False, default=95.00)
+    enabled = Column(Boolean, nullable=False, default=True, index=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="budgets",
         passive_deletes=True,
     )
 

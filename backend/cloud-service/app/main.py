@@ -15,6 +15,7 @@ from app.api.cloud_accounts import router as cloud_accounts_router
 from app.api.relationships import router as relationships_router
 from app.api.intelligence import router as intelligence_router
 from app.api.security import router as security_router
+from app.api.finops import router as finops_router
 
 # Initialize structured logging and database tables
 setup_logging()
@@ -202,4 +203,10 @@ app.include_router(
     security_router,
     prefix="/api/v1/cloud",
     tags=["Security Posture"]
+)
+
+app.include_router(
+    finops_router,
+    prefix="/api/v1/cloud",
+    tags=["Cloud FinOps"]
 )

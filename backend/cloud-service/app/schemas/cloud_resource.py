@@ -1,5 +1,6 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -512,3 +513,287 @@ class SecurityRuleCatalogResponse(BaseModel):
     total_rules: int
     disclaimer: str
     rules: List[SecurityRuleMetadataSchema] = Field(default_factory=list)
+
+
+# ── Cloud Cost Intelligence & FinOps Schemas (Phase 3C.4) ────────────────────
+
+class CurrencyTotalSchema(BaseModel):
+    currency: str
+    unblended_cost: str
+    amortized_cost: Optional[str] = None
+    record_count: int
+
+
+class CostSummaryResponse(BaseModel):
+    workspace_id: uuid.UUID
+    cloud_account_id: Optional[uuid.UUID] = None
+    start_date: date
+    end_date: date
+    granularity: str
+    has_data: bool
+    currency_totals: List[CurrencyTotalSchema] = Field(default_factory=list)
+    top_services: List[Dict[str, Any]] = Field(default_factory=list)
+    by_region: List[Dict[str, Any]] = Field(default_factory=list)
+    data_completeness_note: str
+    disclaimer: str
+
+
+class DailyCostPointSchema(BaseModel):
+    usage_date: date
+    currency: str
+    unblended_cost: str
+    amortized_cost: Optional[str] = None
+    estimated: bool = False
+    service_count: int
+
+
+class DailyCostListResponse(BaseModel):
+    items: List[DailyCostPointSchema]
+    total: int
+    page: int
+    limit: int
+    start_date: date
+    end_date: date
+
+
+class MonthlyCostPointSchema(BaseModel):
+    month: str  # YYYY-MM
+    currency: str
+    unblended_cost: str
+    amortized_cost: Optional[str] = None
+    days_with_data: int
+
+
+class MonthlyCostListResponse(BaseModel):
+    items: List[MonthlyCostPointSchema]
+    total: int
+    page: int
+    limit: int
+    start_date: date
+    end_date: date
+
+
+class ServiceCostBreakdownSchema(BaseModel):
+    service: str
+    currency: str
+    unblended_cost: str
+    amortized_cost: Optional[str] = None
+    share_percent: Optional[float] = None
+    record_count: int
+
+
+class ServiceCostListResponse(BaseModel):
+    items: List[ServiceCostBreakdownSchema]
+    total: int
+    page: int
+    limit: int
+    start_date: date
+    end_date: date
+
+
+class CostTrendPeriodSchema(BaseModel):
+    start_date: date
+    end_date: date
+    currency: str
+    current_cost: str
+    previous_cost: Optional[str] = None
+    delta_amount: Optional[str] = None
+    percentage_change: Optional[float] = None
+    trend_status: str  # "increased" | "decreased" | "unchanged" | "zero_baseline" | "no_baseline"
+
+
+class CostTrendsResponse(BaseModel):
+    workspace_id: uuid.UUID
+    cloud_account_id: Optional[uuid.UUID] = None
+    current_start: date
+    current_end: date
+    previous_start: date
+    previous_end: date
+    trends_by_currency: List[CostTrendPeriodSchema] = Field(default_factory=list)
+    daily_series: List[DailyCostPointSchema] = Field(default_factory=list)
+
+
+class CostAnomalySchema(BaseModel):
+    detection_date: date
+    cloud_account_id: uuid.UUID
+    service: str
+    currency: str
+    actual_cost: str
+    baseline_cost: str
+    baseline_std_dev: str
+    deviation_amount: str
+    deviation_percent: Optional[float] = None
+    severity: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    explanation: str
+
+
+class CostAnomalyListResponse(BaseModel):
+    items: List[CostAnomalySchema]
+    total: int
+    page: int
+    limit: int
+    methodology: str
+    min_history_days: int
+
+
+class FinOpsRecommendationSchema(BaseModel):
+    recommendation_id: str
+    rule_id: str
+    title: str
+    category: str
+    severity: str
+    cloud_account_id: Optional[uuid.UUID] = None
+    service: Optional[str] = None
+    currency: Optional[str] = None
+    observed_spend: Optional[str] = None
+    description: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    advisory_action: str
+    estimated_savings_note: str
+
+
+class FinOpsRecommendationListResponse(BaseModel):
+    items: List[FinOpsRecommendationSchema]
+    total: int
+    page: int
+    limit: int
+    unsupported_checks: List[Dict[str, Any]] = Field(default_factory=list)
+    disclaimer: str
+
+
+class BudgetCreate(BaseModel):
+    workspace_id: uuid.UUID
+    cloud_account_id: Optional[uuid.UUID] = None
+    budget_name: str = Field(..., min_length=2, max_length=150)
+    amount: Decimal = Field(..., gt=Decimal("0"))
+    currency: str = Field(default="USD", min_length=3, max_length=10)
+    period: str = Field(default="monthly")
+    threshold_percent: Decimal = Field(default=Decimal("80.00"), gt=Decimal("0"), le=Decimal("100"))
+    critical_threshold_percent: Decimal = Field(default=Decimal("95.00"), gt=Decimal("0"), le=Decimal("100"))
+    enabled: bool = True
+
+    @field_validator("currency")
+    @classmethod
+    def normalize_currency(cls, v: str) -> str:
+        c = v.strip().upper()
+        if not c.isalpha():
+            raise ValueError("Currency must be a valid alphabetic ISO code (e.g., USD, EUR)")
+        return c
+
+    @field_validator("period")
+    @classmethod
+    def validate_period(cls, v: str) -> str:
+        p = v.strip().lower()
+        if p != "monthly":
+            raise ValueError("Only 'monthly' budget period is supported in Phase 3C.4")
+        return p
+
+    @model_validator(mode="after")
+    def validate_thresholds(self) -> "BudgetCreate":
+        if self.critical_threshold_percent < self.threshold_percent:
+            raise ValueError("critical_threshold_percent must be >= threshold_percent")
+        return self
+
+
+class BudgetUpdate(BaseModel):
+    budget_name: Optional[str] = Field(default=None, min_length=2, max_length=150)
+    amount: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+    currency: Optional[str] = Field(default=None, min_length=3, max_length=10)
+    threshold_percent: Optional[Decimal] = Field(default=None, gt=Decimal("0"), le=Decimal("100"))
+    critical_threshold_percent: Optional[Decimal] = Field(default=None, gt=Decimal("0"), le=Decimal("100"))
+    enabled: Optional[bool] = None
+
+    @field_validator("currency")
+    @classmethod
+    def normalize_currency(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        c = v.strip().upper()
+        if not c.isalpha():
+            raise ValueError("Currency must be a valid alphabetic ISO code (e.g., USD, EUR)")
+        return c
+
+
+class BudgetEvaluationResponse(BaseModel):
+    id: uuid.UUID
+    workspace_id: uuid.UUID
+    cloud_account_id: Optional[uuid.UUID] = None
+    budget_name: str
+    amount: str
+    currency: str
+    period: str
+    threshold_percent: float
+    critical_threshold_percent: float
+    enabled: bool
+    evaluation_month: str
+    actual_spend: str
+    usage_percent: Optional[float] = None
+    status: str  # "normal" | "warning" | "critical" | "exceeded" | "disabled" | "currency_mismatch"
+    projected_spend: Optional[str] = None
+    projection_note: str
+    threshold_methodology: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class BudgetListResponse(BaseModel):
+    items: List[BudgetEvaluationResponse]
+    total: int
+    page: int
+    limit: int
+
+
+class CostSyncRequest(BaseModel):
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    granularity: str = Field(default="DAILY")
+
+    @field_validator("granularity")
+    @classmethod
+    def validate_granularity(cls, v: str) -> str:
+        g = v.strip().upper()
+        if g not in ("DAILY", "MONTHLY"):
+            raise ValueError("granularity must be DAILY or MONTHLY")
+        return g
+
+
+class CostSyncTriggerResponse(BaseModel):
+    job_id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    status: str
+    start_date: date
+    end_date: date
+    granularity: str
+    message: str
+    created_at: datetime
+
+
+class CostSyncJobResponse(BaseModel):
+    id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    triggered_by_user_id: Optional[int] = None
+    status: str
+    start_date: date
+    end_date: date
+    granularity: str
+    records_ingested: int
+    missing_dates: List[str] = Field(default_factory=list)
+    summary: Dict[str, Any] = Field(default_factory=dict)
+    error_details: List[Dict[str, Any]] = Field(default_factory=list)
+    retry_count: int = 0
+    max_retries: int = 3
+    started_at: datetime
+    completed_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CostSyncJobListResponse(BaseModel):
+    items: List[CostSyncJobResponse]
+    total: int
+    page: int
+    limit: int
