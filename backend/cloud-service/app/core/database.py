@@ -471,3 +471,133 @@ def init_db(target_engine=None):
             CREATE INDEX IF NOT EXISTS ix_budgets_account_enabled
             ON budgets (cloud_account_id, enabled);
         """))
+
+        # 11. infrastructure_audit_runs table (Phase 3C.5)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS infrastructure_audit_runs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                sync_job_id UUID REFERENCES cloud_sync_jobs(id) ON DELETE SET NULL,
+                triggered_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                trigger_source VARCHAR(32) NOT NULL DEFAULT 'sync_pipeline',
+                status VARCHAR(30) NOT NULL DEFAULT 'pending',
+                scopes_evaluated JSONB NOT NULL DEFAULT '[]'::jsonb,
+                scopes_failed JSONB NOT NULL DEFAULT '[]'::jsonb,
+                resources_evaluated INTEGER NOT NULL DEFAULT 0,
+                added_count INTEGER NOT NULL DEFAULT 0,
+                removed_count INTEGER NOT NULL DEFAULT 0,
+                modified_count INTEGER NOT NULL DEFAULT 0,
+                unchanged_count INTEGER NOT NULL DEFAULT 0,
+                error_details JSONB NOT NULL DEFAULT '[]'::jsonb,
+                summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+                worker_id VARCHAR(128),
+                lease_token VARCHAR(64),
+                correlation_id VARCHAR(64),
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                heartbeat_at TIMESTAMPTZ,
+                next_retry_at TIMESTAMPTZ,
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                completed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_audit_runs_workspace_created
+            ON infrastructure_audit_runs (workspace_id, created_at);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_audit_runs_account_status
+            ON infrastructure_audit_runs (cloud_account_id, status);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_audit_runs_status_retry
+            ON infrastructure_audit_runs (status, next_retry_at);
+        """))
+
+        # 12. infrastructure_resource_snapshots table (Phase 3C.5)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS infrastructure_resource_snapshots (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                resource_id UUID REFERENCES cloud_resources(id) ON DELETE SET NULL,
+                provider VARCHAR(30) NOT NULL DEFAULT 'aws',
+                resource_type VARCHAR(64) NOT NULL,
+                region VARCHAR(100) NOT NULL,
+                provider_resource_id VARCHAR(255) NOT NULL,
+                name VARCHAR(255),
+                snapshot_state VARCHAR(20) NOT NULL DEFAULT 'present',
+                resource_status VARCHAR(64) NOT NULL DEFAULT 'unknown',
+                tags JSONB NOT NULL DEFAULT '{}'::jsonb,
+                normalized_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+                config_fingerprint VARCHAR(64) NOT NULL,
+                last_audit_run_id UUID REFERENCES infrastructure_audit_runs(id) ON DELETE SET NULL,
+                last_sync_job_id UUID REFERENCES cloud_sync_jobs(id) ON DELETE SET NULL,
+                snapshot_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_infra_snapshot_scope_resource UNIQUE (
+                    cloud_account_id, resource_type, region, provider_resource_id
+                )
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_infra_snap_scope_state
+            ON infrastructure_resource_snapshots (cloud_account_id, resource_type, region, snapshot_state);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_infra_snap_workspace
+            ON infrastructure_resource_snapshots (workspace_id, snapshot_state);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_infra_snap_timestamp
+            ON infrastructure_resource_snapshots (cloud_account_id, resource_type, region, snapshot_timestamp);
+        """))
+
+        # 13. infrastructure_drift_events table (Phase 3C.5)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS infrastructure_drift_events (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                audit_run_id UUID NOT NULL REFERENCES infrastructure_audit_runs(id) ON DELETE CASCADE,
+                cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                resource_id UUID REFERENCES cloud_resources(id) ON DELETE SET NULL,
+                sync_job_id UUID REFERENCES cloud_sync_jobs(id) ON DELETE SET NULL,
+                resource_type VARCHAR(64) NOT NULL,
+                region VARCHAR(100) NOT NULL,
+                provider_resource_id VARCHAR(255) NOT NULL,
+                resource_name VARCHAR(255),
+                change_type VARCHAR(32) NOT NULL,
+                severity VARCHAR(30) NOT NULL DEFAULT 'medium',
+                previous_fingerprint VARCHAR(64),
+                current_fingerprint VARCHAR(64),
+                changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+                before_state JSONB,
+                after_state JSONB,
+                summary TEXT NOT NULL,
+                detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_drift_event_audit_resource_change UNIQUE (
+                    audit_run_id, resource_type, region, provider_resource_id, change_type
+                )
+            );
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_drift_events_workspace_detected
+            ON infrastructure_drift_events (workspace_id, detected_at);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_drift_events_account_change
+            ON infrastructure_drift_events (cloud_account_id, change_type, detected_at);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_drift_events_resource_detected
+            ON infrastructure_drift_events (resource_id, detected_at);
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS ix_drift_events_provider_resource
+            ON infrastructure_drift_events (cloud_account_id, provider_resource_id, detected_at);
+        """))

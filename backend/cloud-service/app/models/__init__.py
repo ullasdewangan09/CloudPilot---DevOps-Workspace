@@ -25,6 +25,12 @@ from app.models.cloud_resource import (
     CostGranularity,
     BudgetPeriod,
     BudgetStatus,
+    DriftChangeType,
+    AuditTriggerSource,
+    SnapshotState,
+    InfrastructureAuditRun,
+    InfrastructureResourceSnapshot,
+    InfrastructureDriftEvent,
 )
 
 __all__ = [
@@ -52,4 +58,10 @@ __all__ = [
     "CostGranularity",
     "BudgetPeriod",
     "BudgetStatus",
+    "DriftChangeType",
+    "AuditTriggerSource",
+    "SnapshotState",
+    "InfrastructureAuditRun",
+    "InfrastructureResourceSnapshot",
+    "InfrastructureDriftEvent",
 ]

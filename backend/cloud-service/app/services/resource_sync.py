@@ -50,6 +50,7 @@ from app.providers.aws.rds import RDSDiscovery
 from app.services.relationship_engine import RelationshipEngine
 from app.services.intelligence import InfrastructureAnalyzer
 from app.services.security import SecurityAnalyzer
+from app.services.audit import DriftDetectionEngine
 from app.core.logging import get_logger, correlation_id_ctx, request_id_ctx
 from app.core.metrics import metrics_registry
 
@@ -710,10 +711,11 @@ class ResourceSyncEngine:
             summary_by_service[svc]["deleted"] += deleted_count
             completed_scope_keys.add((scope.resource_type, scope.region))
 
-        # 3. Synchronize Resource Relationships, Intelligence & Security Posture within the same fenced transaction
+        # 3. Synchronize Resource Relationships, Intelligence, Security Posture & Infrastructure Drift within the same fenced transaction
         relationship_stats = {"created": 0, "deleted": 0, "total_active": 0}
         intelligence_stats = {"created": 0, "updated": 0, "resolved": 0, "total_active": 0}
         security_stats = {"created": 0, "updated": 0, "resolved": 0, "total_active": 0}
+        audit_stats = {"audit_run_id": None, "status": None, "added": 0, "removed": 0, "modified": 0, "unchanged": 0}
         lease_check_cb = (
             (lambda: self._verify_lease_ownership(job.id))
             if (self.worker_id and self.lease_token)
@@ -742,6 +744,17 @@ class ResourceSyncEngine:
                 failed_scopes=failed_scope_keys,
                 extra_completed_sync_types={job.sync_type} if failed_scopes == 0 else None,
                 verify_lease_fn=lease_check_cb,
+            )
+
+        if scope_results:
+            audit_stats = DriftDetectionEngine.audit_sync_scopes(
+                db=self.db,
+                account=account,
+                sync_job=job,
+                scope_results=scope_results,
+                timestamp=now_utc,
+                verify_lease_fn=lease_check_cb,
+                triggered_by_user_id=job.triggered_by_user_id,
             )
 
         # Compute total active resources currently in DB for this cloud account
@@ -778,6 +791,7 @@ class ResourceSyncEngine:
                 "resolved": security_stats.get("resolved", 0),
                 "total_active": security_stats.get("total_active", 0),
             },
+            "drift_audit": audit_stats,
         }
 
         # Update Job Record with atomic fencing verification

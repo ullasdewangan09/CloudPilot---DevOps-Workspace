@@ -92,6 +92,22 @@ class SecurityClassification(str, enum.Enum):
     INSUFFICIENT_DATA = "insufficient_data"
 
 
+class DriftChangeType(str, enum.Enum):
+    RESOURCE_ADDED = "RESOURCE_ADDED"
+    RESOURCE_REMOVED = "RESOURCE_REMOVED"
+    RESOURCE_MODIFIED = "RESOURCE_MODIFIED"
+
+
+class AuditTriggerSource(str, enum.Enum):
+    SYNC_PIPELINE = "sync_pipeline"
+    MANUAL_AUDIT = "manual_audit"
+
+
+class SnapshotState(str, enum.Enum):
+    PRESENT = "present"
+    REMOVED = "removed"
+
+
 class CostGranularity(str, enum.Enum):
     DAILY = "DAILY"
     MONTHLY = "MONTHLY"
@@ -1196,6 +1212,235 @@ class Budget(Base):
     account = relationship(
         "CloudAccount",
         back_populates="budgets",
+        passive_deletes=True,
+    )
+
+
+class InfrastructureAuditRun(Base):
+    """
+    Durable Infrastructure Drift Audit Execution & Job Queue Record (Phase 3C.5).
+    Tracks both sync-pipeline triggered audits and durable manual audit jobs queued for CloudSyncWorker.
+    """
+    __tablename__ = "infrastructure_audit_runs"
+    __table_args__ = (
+        Index("ix_audit_runs_workspace_created", "workspace_id", "created_at"),
+        Index("ix_audit_runs_account_status", "cloud_account_id", "status"),
+        Index("ix_audit_runs_status_retry", "status", "next_retry_at"),
+        {"extend_existing": True},
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    sync_job_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_sync_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    triggered_by_user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    trigger_source = Column(String(32), nullable=False, default=AuditTriggerSource.SYNC_PIPELINE.value)
+    status = Column(String(30), nullable=False, default=SyncStatus.PENDING.value, index=True)
+
+    scopes_evaluated = Column(JSONB, nullable=False, default=list)
+    scopes_failed = Column(JSONB, nullable=False, default=list)
+
+    resources_evaluated = Column(Integer, nullable=False, default=0)
+    added_count = Column(Integer, nullable=False, default=0)
+    removed_count = Column(Integer, nullable=False, default=0)
+    modified_count = Column(Integer, nullable=False, default=0)
+    unchanged_count = Column(Integer, nullable=False, default=0)
+
+    error_details = Column(JSONB, nullable=False, default=list)
+    summary = Column(JSONB, nullable=False, default=dict)
+
+    worker_id = Column(String(128), nullable=True, index=True)
+    lease_token = Column(String(64), nullable=True)
+    correlation_id = Column(String(64), nullable=True, index=True)
+
+    retry_count = Column(Integer, nullable=False, default=0)
+    max_retries = Column(Integer, nullable=False, default=3)
+
+    heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    next_retry_at = Column(DateTime(timezone=True), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="audit_runs",
+        passive_deletes=True,
+    )
+
+
+class InfrastructureResourceSnapshot(Base):
+    """
+    Normalized Canonical Resource Configuration Baseline (Phase 3C.5).
+    Stores the latest committed sanitized snapshot and deterministic SHA-256 fingerprint
+    per (cloud_account_id, resource_type, region, provider_resource_id).
+    """
+    __tablename__ = "infrastructure_resource_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "cloud_account_id",
+            "resource_type",
+            "region",
+            "provider_resource_id",
+            name="uq_infra_snapshot_scope_resource",
+        ),
+        Index("ix_infra_snap_scope_state", "cloud_account_id", "resource_type", "region", "snapshot_state"),
+        Index("ix_infra_snap_workspace", "workspace_id", "snapshot_state"),
+        Index("ix_infra_snap_timestamp", "cloud_account_id", "resource_type", "region", "snapshot_timestamp"),
+        {"extend_existing": True},
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    resource_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_resources.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    provider = Column(String(30), nullable=False, default="aws")
+    resource_type = Column(String(64), nullable=False, index=True)
+    region = Column(String(100), nullable=False, index=True)
+    provider_resource_id = Column(String(255), nullable=False)
+    name = Column(String(255), nullable=True)
+
+    snapshot_state = Column(String(20), nullable=False, default=SnapshotState.PRESENT.value, index=True)
+    resource_status = Column(String(64), nullable=False, default="unknown")
+    tags = Column(JSONB, nullable=False, default=dict)
+    normalized_config = Column(JSONB, nullable=False, default=dict)
+    config_fingerprint = Column(String(64), nullable=False, index=True)
+
+    last_audit_run_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("infrastructure_audit_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    last_sync_job_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_sync_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    snapshot_timestamp = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="resource_snapshots",
+        passive_deletes=True,
+    )
+
+
+class InfrastructureDriftEvent(Base):
+    """
+    Immutable Infrastructure Drift Event Audit Trail (Phase 3C.5).
+    Records deterministic RESOURCE_ADDED, RESOURCE_REMOVED, and RESOURCE_MODIFIED events
+    with sanitized before/after evidence and unique idempotency per audit run.
+    """
+    __tablename__ = "infrastructure_drift_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "audit_run_id",
+            "resource_type",
+            "region",
+            "provider_resource_id",
+            "change_type",
+            name="uq_drift_event_audit_resource_change",
+        ),
+        Index("ix_drift_events_workspace_detected", "workspace_id", "detected_at"),
+        Index("ix_drift_events_account_change", "cloud_account_id", "change_type", "detected_at"),
+        Index("ix_drift_events_resource_detected", "resource_id", "detected_at"),
+        Index("ix_drift_events_provider_resource", "cloud_account_id", "provider_resource_id", "detected_at"),
+        {"extend_existing": True},
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    audit_run_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("infrastructure_audit_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    cloud_account_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    workspace_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    resource_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_resources.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    sync_job_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cloud_sync_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    resource_type = Column(String(64), nullable=False, index=True)
+    region = Column(String(100), nullable=False, index=True)
+    provider_resource_id = Column(String(255), nullable=False, index=True)
+    resource_name = Column(String(255), nullable=True)
+
+    change_type = Column(String(32), nullable=False, index=True)
+    severity = Column(String(30), nullable=False, default=InsightSeverity.MEDIUM.value, index=True)
+
+    previous_fingerprint = Column(String(64), nullable=True)
+    current_fingerprint = Column(String(64), nullable=True)
+    changed_fields = Column(JSONB, nullable=False, default=list)
+    before_state = Column(JSONB, nullable=True)
+    after_state = Column(JSONB, nullable=True)
+    summary = Column(Text, nullable=False)
+
+    detected_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    account = relationship(
+        "CloudAccount",
+        back_populates="drift_events",
+        passive_deletes=True,
+    )
+    audit_run = relationship(
+        "InfrastructureAuditRun",
         passive_deletes=True,
     )
 

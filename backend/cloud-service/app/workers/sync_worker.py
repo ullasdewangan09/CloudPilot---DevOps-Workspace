@@ -38,8 +38,14 @@ from app.core.logging import (
     reset_correlation_context,
     clear_correlation_context,
 )
-from app.models.cloud_resource import CloudSyncJob, CostSyncJob, SyncStatus
+from app.models.cloud_resource import CloudSyncJob, CostSyncJob, InfrastructureAuditRun, SyncStatus
 from app.services.job_queue import JobQueueService
+from app.services.audit.drift_engine import (
+    AuditJobQueue,
+    AuditRunNotFoundError,
+    DriftDetectionEngine,
+    RecoverableAuditError,
+)
 from app.services.finops.ingestion import (
     CostIngestionEngine,
     CostSyncJobQueue,
@@ -466,6 +472,120 @@ class CloudSyncWorker:
             return self._execute_cost_job(claimed_cost)
         return None
 
+    def _audit_heartbeat_ticker(self, audit_run_id: uuid.UUID, lease_token: Optional[str] = None) -> None:
+        while not self._heartbeat_stop.is_set() and not self._stop_requested.is_set():
+            self._heartbeat_stop.wait(self.heartbeat_interval)
+            if self._heartbeat_stop.is_set():
+                break
+            try:
+                db = self.session_factory()
+                try:
+                    AuditJobQueue.update_heartbeat(
+                        db=db,
+                        job_id=audit_run_id,
+                        worker_id=self.worker_id,
+                        lease_token=lease_token,
+                    )
+                finally:
+                    db.close()
+            except Exception as exc:
+                logger.warning(f"Error pulsing heartbeat for audit job {audit_run_id}: {exc}")
+
+    def _execute_audit_job(self, claimed_run: InfrastructureAuditRun) -> Optional[InfrastructureAuditRun]:
+        run_id = claimed_run.id
+        lease_token = claimed_run.lease_token
+        correlation_id = claimed_run.correlation_id
+
+        with self._current_job_lock:
+            self._current_job_id = run_id
+
+        db = self.session_factory()
+        ctx_tokens = set_correlation_context(
+            correlation_id=correlation_id,
+            job_id=str(run_id),
+            workspace_id=str(claimed_run.workspace_id),
+            cloud_account_id=str(claimed_run.cloud_account_id),
+            worker_id=self.worker_id,
+        )
+
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._audit_heartbeat_ticker,
+            args=(run_id, lease_token),
+            daemon=True,
+            name=f"audit-heartbeat-{run_id}",
+        )
+        self._heartbeat_thread.start()
+
+        try:
+            result_run = DriftDetectionEngine.execute_manual_audit_job(
+                db=db,
+                audit_run_id=run_id,
+                worker_id=self.worker_id,
+                lease_token=lease_token,
+            )
+            if result_run:
+                db.refresh(result_run)
+                db.expunge(result_run)
+            return result_run
+        except LeaseLostError as lease_exc:
+            logger.warning(f"Worker '{self.worker_id}' lost lease for audit job {run_id}: {lease_exc}")
+            return None
+        except RecoverableAuditError as rec_exc:
+            retry_db = self.session_factory()
+            try:
+                retry_run = AuditJobQueue.schedule_retry(
+                    db=retry_db,
+                    job_id=run_id,
+                    error_message=str(rec_exc),
+                    code="TRANSIENT_AUDIT_ERROR",
+                    worker_id=self.worker_id,
+                    lease_token=lease_token,
+                )
+                if retry_run:
+                    retry_db.refresh(retry_run)
+                    retry_db.expunge(retry_run)
+                return retry_run
+            finally:
+                retry_db.close()
+        except Exception as exc:
+            logger.exception(f"Fatal error during manual audit job {run_id}: {exc}")
+            try:
+                fail_db = self.session_factory()
+                try:
+                    AuditJobQueue.schedule_retry(
+                        db=fail_db,
+                        job_id=run_id,
+                        error_message=f"Worker execution error: {exc}",
+                        code="WORKER_EXECUTION_ERROR",
+                        worker_id=self.worker_id,
+                        lease_token=lease_token,
+                    )
+                finally:
+                    fail_db.close()
+            except Exception as fail_err:
+                logger.exception(f"Failed to record audit failure for job {run_id}: {fail_err}")
+            return None
+        finally:
+            self._stop_heartbeat()
+            db.close()
+            reset_correlation_context(ctx_tokens)
+            with self._current_job_lock:
+                self._current_job_id = None
+
+    def run_once_audit(self) -> Optional[InfrastructureAuditRun]:
+        """Performs one durable manual audit poll/recovery cycle without blocking resource sync."""
+        db = self.session_factory()
+        try:
+            AuditJobQueue.recover_abandoned_jobs(db=db, lease_seconds=self.lease_seconds)
+            claimed_audit = AuditJobQueue.claim_next_job(db=db, worker_id=self.worker_id)
+        finally:
+            db.close()
+
+        if claimed_audit:
+            return self._execute_audit_job(claimed_audit)
+        return None
+
     def run(self) -> None:
         """
         Main worker execution loop. Continuously polls and processes jobs
@@ -489,6 +609,9 @@ class CloudSyncWorker:
                 if not job and self.is_running:
                     cost_job = self.run_once_cost()
                     if cost_job:
+                        continue
+                    audit_job = self.run_once_audit()
+                    if audit_job:
                         continue
                 if not job and self.is_running:
                     # Sleep in small slices so shutdown signals break immediately

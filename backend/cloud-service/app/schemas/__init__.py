@@ -62,6 +62,13 @@ from app.schemas.cloud_resource import (
     CostSyncTriggerResponse,
     CostSyncJobResponse,
     CostSyncJobListResponse,
+    DriftEventResponse,
+    DriftEventListResponse,
+    AuditRunResponse,
+    AuditRunListResponse,
+    DriftSummaryResponse,
+    AuditTriggerRequest,
+    AuditTriggerResponse,
 )
 
 __all__ = [
@@ -126,4 +133,11 @@ __all__ = [
     "CostSyncTriggerResponse",
     "CostSyncJobResponse",
     "CostSyncJobListResponse",
+    "DriftEventResponse",
+    "DriftEventListResponse",
+    "AuditRunResponse",
+    "AuditRunListResponse",
+    "DriftSummaryResponse",
+    "AuditTriggerRequest",
+    "AuditTriggerResponse",
 ]

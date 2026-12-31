@@ -469,6 +469,45 @@ class RedisCacheManager:
         return f"{KEY_PREFIX}:finops:account:{subscope}:{workspace_id}:{account_id}:{gen}:{query_hash}"
 
     @staticmethod
+    def build_audit_workspace_key(
+        workspace_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        ws_generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for workspace-level drift & audit queries."""
+        gen = ws_generation if ws_generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:audit:workspace:{subscope}:{workspace_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_audit_account_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for account-level drift & audit queries."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:audit:account:{subscope}:{workspace_id}:{account_id}:{gen}:{query_hash}"
+
+    @staticmethod
+    def build_audit_resource_key(
+        workspace_id: uuid.UUID,
+        account_id: uuid.UUID,
+        resource_id: uuid.UUID,
+        subscope: str,
+        params: Dict[str, Any],
+        generation: Optional[int] = None,
+    ) -> str:
+        """Builds deterministic versioned cache key for resource-level drift history queries."""
+        gen = generation if generation is not None else 1
+        query_hash = RedisCacheManager._hash_params(params)
+        return f"{KEY_PREFIX}:audit:resource:{subscope}:{workspace_id}:{account_id}:{resource_id}:{gen}:{query_hash}"
+
+    @staticmethod
     def build_sync_status_key(
         workspace_id: uuid.UUID,
         account_id: uuid.UUID,
@@ -567,6 +606,7 @@ class RedisCacheManager:
         ws_intel_pattern = f"{KEY_PREFIX}:intelligence:workspace:*:{workspace_id}:*"
         ws_sec_pattern = f"{KEY_PREFIX}:security:workspace:*:{workspace_id}:*"
         ws_fin_pattern = f"{KEY_PREFIX}:finops:workspace:*:{workspace_id}:*"
+        ws_audit_pattern = f"{KEY_PREFIX}:audit:workspace:*:{workspace_id}:*"
         invalidated_count = 0
 
         try:
@@ -579,7 +619,8 @@ class RedisCacheManager:
             ws_intel_keys = list(cli.scan_iter(match=ws_intel_pattern, count=100))
             ws_sec_keys = list(cli.scan_iter(match=ws_sec_pattern, count=100))
             ws_fin_keys = list(cli.scan_iter(match=ws_fin_pattern, count=100))
-            all_keys = list(set(keys + ws_keys + ws_intel_keys + ws_sec_keys + ws_fin_keys))
+            ws_audit_keys = list(cli.scan_iter(match=ws_audit_pattern, count=100))
+            all_keys = list(set(keys + ws_keys + ws_intel_keys + ws_sec_keys + ws_fin_keys + ws_audit_keys))
             if all_keys:
                 invalidated_count = cli.delete(*all_keys)
                 logger.info(

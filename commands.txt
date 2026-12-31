@@ -401,7 +401,39 @@ curl "http://localhost:8001/api/v1/cloud/budgets?workspace_id=<workspace-id>" \
   -H "Authorization: Bearer <jwt-token>"
 
 -------------------------------------------------------------------------------
-16. INTERACTIVE PORTALS & DOCUMENTATION URLS
+16. INFRASTRUCTURE DRIFT DETECTION & AUDIT ENGINE APIs (PHASE 3C.5)
+-------------------------------------------------------------------------------
+# Run Phase 3C.5 drift detection & audit tests:
+pytest backend/cloud-service/tests/test_drift_audit.py -v
+
+# Queue durable manual infrastructure drift audit job (Owner/Admin -> HTTP 202 Accepted):
+curl -X POST "http://localhost:8001/api/v1/cloud/accounts/<account-id>/audit" \
+  -H "Authorization: Bearer <jwt-token>" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+
+# Workspace & account drift summaries:
+curl "http://localhost:8001/api/v1/cloud/audit/drift/summary?workspace_id=<workspace-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/audit/drift/summary" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Paginated drift events with filters & single-event evidence detail:
+curl "http://localhost:8001/api/v1/cloud/audit/drift/events?workspace_id=<workspace-id>&change_type=RESOURCE_MODIFIED&page=1&limit=20" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/audit/drift/events/<event-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+# Resource-specific drift change history & account audit execution history:
+curl "http://localhost:8001/api/v1/cloud/resources/<resource-id>/audit/drift/history" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/audit/runs" \
+  -H "Authorization: Bearer <jwt-token>"
+curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/audit/runs/<audit-run-id>" \
+  -H "Authorization: Bearer <jwt-token>"
+
+-------------------------------------------------------------------------------
+17. INTERACTIVE PORTALS & DOCUMENTATION URLS
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs

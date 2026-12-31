@@ -66,7 +66,7 @@ def clean_database():
     with test_engine.connect() as conn:
         assert conn.execute(text("SELECT current_database();")).scalar() == "cloudpilot_test"
         conn.execute(text("""
-            TRUNCATE TABLE cloud_worker_heartbeats, budgets, cost_sync_jobs, cloud_cost_records, cloud_security_findings, cloud_infrastructure_insights, cloud_resource_relationships, cloud_sync_jobs, cloud_resources, cloud_accounts, workspace_audit_logs, workspace_members, workspaces, users RESTART IDENTITY CASCADE;
+            TRUNCATE TABLE infrastructure_drift_events, infrastructure_resource_snapshots, infrastructure_audit_runs, cloud_worker_heartbeats, budgets, cost_sync_jobs, cloud_cost_records, cloud_security_findings, cloud_infrastructure_insights, cloud_resource_relationships, cloud_sync_jobs, cloud_resources, cloud_accounts, workspace_audit_logs, workspace_members, workspaces, users RESTART IDENTITY CASCADE;
         """))
         conn.commit()
     # Clean up Redis test keys if Redis is available

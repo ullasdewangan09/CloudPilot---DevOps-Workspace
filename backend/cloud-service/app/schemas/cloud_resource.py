@@ -797,3 +797,99 @@ class CostSyncJobListResponse(BaseModel):
     total: int
     page: int
     limit: int
+
+
+# ── Phase 3C.5 Infrastructure Drift Detection & Audit Engine Schemas ─────────
+
+class DriftEventResponse(BaseModel):
+    id: uuid.UUID
+    audit_run_id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    resource_id: Optional[uuid.UUID] = None
+    sync_job_id: Optional[uuid.UUID] = None
+    resource_type: str
+    region: str
+    provider_resource_id: str
+    resource_name: Optional[str] = None
+    change_type: str
+    severity: str
+    previous_fingerprint: Optional[str] = None
+    current_fingerprint: Optional[str] = None
+    changed_fields: List[str] = Field(default_factory=list)
+    before_state: Optional[Dict[str, Any]] = None
+    after_state: Optional[Dict[str, Any]] = None
+    summary: str
+    detected_at: datetime
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DriftEventListResponse(BaseModel):
+    items: List[DriftEventResponse]
+    total: int
+    page: int
+    limit: int
+
+
+class AuditRunResponse(BaseModel):
+    id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    workspace_id: uuid.UUID
+    sync_job_id: Optional[uuid.UUID] = None
+    triggered_by_user_id: Optional[int] = None
+    trigger_source: str
+    status: str
+    scopes_evaluated: List[Dict[str, Any]] = Field(default_factory=list)
+    scopes_failed: List[Dict[str, Any]] = Field(default_factory=list)
+    resources_evaluated: int = 0
+    added_count: int = 0
+    removed_count: int = 0
+    modified_count: int = 0
+    unchanged_count: int = 0
+    error_details: List[Dict[str, Any]] = Field(default_factory=list)
+    summary: Dict[str, Any] = Field(default_factory=dict)
+    correlation_id: Optional[str] = None
+    retry_count: int = 0
+    max_retries: int = 3
+    started_at: datetime
+    completed_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AuditRunListResponse(BaseModel):
+    items: List[AuditRunResponse]
+    total: int
+    page: int
+    limit: int
+
+
+class DriftSummaryResponse(BaseModel):
+    workspace_id: uuid.UUID
+    cloud_account_id: Optional[uuid.UUID] = None
+    total_events: int = 0
+    by_change_type: Dict[str, int] = Field(default_factory=dict)
+    by_severity: Dict[str, int] = Field(default_factory=dict)
+    by_resource_type: Dict[str, int] = Field(default_factory=dict)
+    active_snapshots: int = 0
+    removed_snapshots: int = 0
+    latest_audit_run: Optional[AuditRunResponse] = None
+    recent_events: List[DriftEventResponse] = Field(default_factory=list)
+
+
+class AuditTriggerRequest(BaseModel):
+    resource_types: Optional[List[str]] = None
+    regions: Optional[List[str]] = None
+
+
+class AuditTriggerResponse(BaseModel):
+    audit_run_id: uuid.UUID
+    cloud_account_id: uuid.UUID
+    status: str
+    trigger_source: str
+    message: str
+    created_at: datetime

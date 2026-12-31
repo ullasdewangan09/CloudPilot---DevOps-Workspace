@@ -173,3 +173,24 @@ class CloudAccount(Base):
         cascade="all, delete-orphan",
         passive_deletes=True
     )
+
+    audit_runs = relationship(
+        "InfrastructureAuditRun",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
+
+    resource_snapshots = relationship(
+        "InfrastructureResourceSnapshot",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
+
+    drift_events = relationship(
+        "InfrastructureDriftEvent",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
