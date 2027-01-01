@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
-from urllib.parse import urlencode
+from typing import Set
+from urllib.parse import urlencode, urlparse
 
 from dotenv import load_dotenv
 
@@ -21,22 +22,31 @@ load_dotenv(SERVICE_ROOT / ".env", override=True)
 
 def _required_env(name: str) -> str:
     value = os.getenv(name)
-    if not value:
+    if not value or not value.strip():
         raise RuntimeError(
             f"{name} is not set. Add it to {SERVICE_ROOT / '.env'} "
             "or export it before starting the auth service."
         )
-    return value
+    return value.strip()
 
+
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+TESTING = os.getenv("TESTING", "").lower() in ("true", "1", "yes")
+ENABLE_MOCK_OAUTH = os.getenv("ENABLE_MOCK_OAUTH", "false").strip().lower() in ("true", "1", "yes")
 
 DATABASE_URL = os.getenv("TEST_DATABASE_URL") or _required_env("DATABASE_URL")
 JWT_SECRET = _required_env("JWT_SECRET")
+if JWT_SECRET in {"cloudpilot_secret", "change_this_secret_in_production", "replace_with_a_long_random_secret"} and not TESTING:
+    raise RuntimeError("JWT_SECRET uses an insecure placeholder value. Provision a cryptographically strong secret.")
 
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 
 ACCESS_TOKEN_EXPIRE_MINUTES = int(
     os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60)
 )
+OAUTH_STATE_EXPIRE_SECONDS = int(os.getenv("OAUTH_STATE_EXPIRE_SECONDS", 600))
+OAUTH_EXCHANGE_CODE_EXPIRE_SECONDS = int(os.getenv("OAUTH_EXCHANGE_CODE_EXPIRE_SECONDS", 120))
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true" if ENVIRONMENT in ("staging", "production") else "false").lower() in ("true", "1", "yes")
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -67,6 +77,51 @@ MICROSOFT_REDIRECT_URI = os.getenv(
     f"{API_BASE_URL}/api/v1/auth/microsoft/callback"
 )
 MICROSOFT_TENANT = os.getenv("MICROSOFT_TENANT", "common")
+
+
+def is_mock_oauth_enabled() -> bool:
+    """Mock OAuth is strictly permitted only when ENVIRONMENT=development AND ENABLE_MOCK_OAUTH=true."""
+    return ENVIRONMENT == "development" and ENABLE_MOCK_OAUTH
+
+
+def _origin_of(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def get_allowed_redirect_origins() -> Set[str]:
+    origins: Set[str] = set()
+    for base in (API_BASE_URL, FRONTEND_SUCCESS_URL):
+        orig = _origin_of(base)
+        if orig:
+            origins.add(orig)
+    extra = os.getenv("ALLOWED_REDIRECT_ORIGINS", "")
+    for item in extra.split(","):
+        cleaned = _origin_of(item)
+        if cleaned:
+            origins.add(cleaned)
+    return origins
+
+
+def validate_redirect_url(url: str) -> str:
+    """Validates a redirect target strictly against ALLOWED_REDIRECT_ORIGINS with safe scheme checks."""
+    if not url or not isinstance(url, str):
+        raise ValueError("Redirect URL is required.")
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Redirect URL contains forbidden control characters.")
+    parsed = urlparse(cleaned)
+    allowed_schemes = ("https",) if (ENVIRONMENT == "production" and not TESTING) else ("http", "https")
+    if parsed.scheme.lower() not in allowed_schemes:
+        raise ValueError(f"Disallowed redirect URL scheme '{parsed.scheme}'.")
+    if not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError("Malformed or credential-bearing redirect URL.")
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    if origin not in get_allowed_redirect_origins():
+        raise ValueError(f"Redirect origin '{origin}' is not in ALLOWED_REDIRECT_ORIGINS.")
+    return cleaned
 
 
 def with_query_params(base_url: str, params: dict) -> str:

@@ -17,7 +17,7 @@ py -m uvicorn app.main:app --reload --port 8001
 -------------------------------------------------------------------------------
 2. STARTING VIA DOCKER COMPOSE (RECOMMENDED CONTAINER MODE)
 -------------------------------------------------------------------------------
-# Start all microservices (Redis, Auth Service, Cloud Service) in detached mode:
+# Start all microservices (requires JWT_SECRET and FERNET_KEY in env/.env):
 docker compose up -d
 
 # Build and start containers:
@@ -437,6 +437,11 @@ curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/audit/runs/<audit
 -------------------------------------------------------------------------------
 # Auth Service Swagger API Docs:
 http://localhost:8000/docs
+
+# Hardened OAuth Exchange & Authenticated Linking (Phase 3D.2A):
+# POST http://localhost:8000/api/v1/auth/oauth/exchange  (Payload: {"code": "<exchange_code>"})
+# GET  http://localhost:8000/api/v1/auth/<google|github|microsoft>/link  (Requires Bearer JWT)
+# GET  http://localhost:8000/api/v1/auth/social-links  (Requires Bearer JWT)
 
 # Cloud Service Swagger API Docs:
 http://localhost:8001/docs

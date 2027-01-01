@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.cache import cache_manager
+from app.core.security import encrypt_credential
 from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     CloudInfrastructureInsight,
@@ -63,8 +64,8 @@ def intel_account(db, test_workspace):
         name="Intelligence AWS Account",
         account_id="123456789012",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::123456789012:role/CloudPilotIntelRole",
-        external_id="super-secret-external-id-3c2",
+        role_arn=encrypt_credential("arn:aws:iam::123456789012:role/CloudPilotIntelRole"),
+        external_id=encrypt_credential("super-secret-external-id-3c2"),
         status="active",
         is_active=True,
     )
@@ -82,8 +83,8 @@ def second_intel_account(db, test_workspace):
         name="Second Intelligence Account",
         account_id="999988887777",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::999988887777:role/SecondIntelRole",
-        external_id="second-secret-external-id-3c2",
+        role_arn=encrypt_credential("arn:aws:iam::999988887777:role/SecondIntelRole"),
+        external_id=encrypt_credential("second-secret-external-id-3c2"),
         status="active",
         is_active=True,
     )

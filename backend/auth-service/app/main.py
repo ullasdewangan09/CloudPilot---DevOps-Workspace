@@ -561,15 +561,29 @@ def login_page():
                 showToast('Signed out successfully.', 'success');
             }
             
-            // Check if already logged in or redirected with a token
-            window.addEventListener('load', function() {
+            // Check if redirected back with single-use OAuth exchange code (never JWT in URL)
+            window.addEventListener('load', async function() {
                 const urlParams = new URLSearchParams(window.location.search);
-                const token = urlParams.get('token');
+                const code = urlParams.get('code');
+                const provider = urlParams.get('provider');
                 
-                if (token) {
-                    // Clear token from URI query params quietly
+                if (code && provider) {
                     window.history.replaceState({}, document.title, window.location.pathname);
-                    handleSuccess(token, 'authenticated user');
+                    try {
+                        const res = await fetch('/api/v1/auth/oauth/exchange', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ code: code })
+                        });
+                        if (res.ok) {
+                            const data = await res.json();
+                            handleSuccess(data.access_token, provider + ' user');
+                        } else {
+                            showToast('OAuth code exchange failed.', 'error');
+                        }
+                    } catch (err) {
+                        showToast('OAuth exchange error.', 'error');
+                    }
                 } else {
                     const cachedToken = localStorage.getItem('cp_token');
                     if (cachedToken) {

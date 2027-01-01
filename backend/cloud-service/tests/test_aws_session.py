@@ -429,3 +429,73 @@ def test_ephemeral_client_and_session_creation(mock_boto_client, mock_boto_sessi
         region_name="us-east-1"
     )
 
+
+# ==============================================================================
+# 7. PHASE 3D.2A SECRET CONFIG & FAIL-CLOSED FERNET DECRYPTION
+# ==============================================================================
+
+def test_missing_fernet_or_jwt_secret_fails_fast(monkeypatch):
+    """Verify missing FERNET_KEY or JWT_SECRET fails fast at startup without defaults or leaks."""
+    from app.core import config as cloud_config
+    with monkeypatch.context() as m:
+        m.delenv("FERNET_KEY", raising=False)
+        m.delenv("ENCRYPTION_KEY", raising=False)
+        with pytest.raises(RuntimeError, match="FERNET_KEY"):
+            cloud_config._required_fernet_key()
+
+        m.setenv("FERNET_KEY", "not-a-valid-fernet-key")
+        with pytest.raises(RuntimeError, match="FERNET_KEY is invalid"):
+            cloud_config._required_fernet_key()
+
+        m.delenv("JWT_SECRET", raising=False)
+        with pytest.raises(RuntimeError, match="JWT_SECRET"):
+            cloud_config._required_env("JWT_SECRET")
+
+
+def test_fail_closed_fernet_decryption_rejects_invalid_token_and_wrong_key(monkeypatch):
+    """Verify decrypt_credential fails closed on corrupted tokens, plaintext legacy rows, and wrong keys."""
+    from cryptography.fernet import Fernet
+    from app.core import security as cloud_security
+    from app.core.security import CredentialDecryptionError, decrypt_credential
+
+    # 1. Invalid / plaintext value MUST NOT be returned as plaintext
+    secret_plain_arn = "arn:aws:iam::123456789012:role/LegacyPlaintextRole"
+    with pytest.raises(CredentialDecryptionError) as exc_plain:
+        decrypt_credential(secret_plain_arn)
+    assert secret_plain_arn not in str(exc_plain.value)
+
+    # 2. Wrong FERNET_KEY fails closed and does not leak ciphertext
+    key_a = Fernet.generate_key().decode("utf-8")
+    key_b = Fernet.generate_key().decode("utf-8")
+    encrypted_with_a = Fernet(key_a.encode("utf-8")).encrypt(secret_plain_arn.encode("utf-8")).decode("utf-8")
+
+    with monkeypatch.context() as m:
+        m.setattr(cloud_security, "FERNET_KEY", key_b)
+        with pytest.raises(CredentialDecryptionError) as exc_wrong:
+            decrypt_credential(encrypted_with_a)
+        assert encrypted_with_a not in str(exc_wrong.value)
+        assert key_b not in str(exc_wrong.value)
+
+
+def test_from_cloud_account_never_passes_undecrypted_creds_to_aws(db, test_workspace):
+    """Verify AWSSessionManager.from_cloud_account fails closed if DB holds unencrypted or corrupted values."""
+    account = CloudAccount(
+        workspace_id=test_workspace,
+        provider="aws",
+        name="Legacy Unencrypted Account",
+        account_id="123456789012",
+        default_region="us-east-1",
+        role_arn="arn:aws:iam::123456789012:role/UnencryptedLegacyRole",
+        external_id="unencrypted-ext-id",
+        status="active",
+        is_active=True,
+    )
+    db.add(account)
+    db.commit()
+
+    with pytest.raises(AWSValidationError) as exc_info:
+        AWSSessionManager.from_cloud_account(account)
+    assert exc_info.value.code == "CREDENTIAL_DECRYPTION_FAILED"
+    assert "UnencryptedLegacyRole" not in exc_info.value.message
+    assert "unencrypted-ext-id" not in exc_info.value.message
+

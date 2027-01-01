@@ -30,13 +30,16 @@ def get_db():
 
 
 def init_db():
-    from app.models.user import User
+    from app.models.user import OAuthExchangeCode, OAuthFlowState, User, UserSocialLink
     from app.models.workspace import Workspace, WorkspaceMember, WorkspaceAuditLog
 
     Base.metadata.create_all(
         bind=engine,
         tables=[
             User.__table__,
+            UserSocialLink.__table__,
+            OAuthFlowState.__table__,
+            OAuthExchangeCode.__table__,
             Workspace.__table__,
             WorkspaceMember.__table__,
             WorkspaceAuditLog.__table__

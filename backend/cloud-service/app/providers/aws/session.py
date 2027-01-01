@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     NoCredentialsError = Exception
     BotoConfig = None
 
-from app.core.security import decrypt_credential
+from app.core.security import CredentialDecryptionError, decrypt_credential
 
 # Standard AWS IAM Role ARN pattern: arn:aws:iam::<12-digit account>:role/<role-name>
 AWS_ROLE_ARN_REGEX = re.compile(r"^arn:aws:iam::\d{12}:role/[\w+=,.@-]{1,512}$")
@@ -153,11 +153,22 @@ class AWSSessionManager:
         external_id: Optional[str],
         account_id: Optional[str] = None,
         region: str = "us-east-1",
-        duration_seconds: int = DEFAULT_DURATION_SECONDS
+        duration_seconds: int = DEFAULT_DURATION_SECONDS,
+        encrypted: bool = False,
     ):
-        # In-memory decryption if stored as Fernet ciphertext (starts with gAAAAA)
-        self.role_arn: Optional[str] = decrypt_credential(role_arn.strip()) if role_arn else None
-        self.external_id: Optional[str] = decrypt_credential(external_id.strip()) if external_id else None
+        if encrypted:
+            try:
+                self.role_arn: Optional[str] = decrypt_credential(role_arn.strip()) if role_arn else None
+                self.external_id: Optional[str] = decrypt_credential(external_id.strip()) if external_id else None
+            except CredentialDecryptionError as exc:
+                raise AWSValidationError(
+                    "Stored AWS account credentials failed cryptographic decryption. "
+                    "Verify FERNET_KEY configuration or re-encrypt legacy records.",
+                    code="CREDENTIAL_DECRYPTION_FAILED",
+                ) from exc
+        else:
+            self.role_arn = role_arn.strip() if role_arn else None
+            self.external_id = external_id.strip() if external_id else None
         self.account_id: Optional[str] = account_id.strip() if account_id else None
         self.region: str = region.strip() if region else "us-east-1"
         self.duration_seconds: int = duration_seconds
@@ -222,13 +233,14 @@ class AWSSessionManager:
         region: Optional[str] = None,
         duration_seconds: int = DEFAULT_DURATION_SECONDS
     ) -> "AWSSessionManager":
-        """Instantiate AWSSessionManager from a CloudAccount ORM instance."""
+        """Instantiate AWSSessionManager from a CloudAccount ORM instance (fails closed if decryption fails)."""
         return cls(
             role_arn=getattr(account, "role_arn", None),
             external_id=getattr(account, "external_id", None),
             account_id=getattr(account, "account_id", None),
             region=region or getattr(account, "default_region", "us-east-1") or "us-east-1",
-            duration_seconds=duration_seconds
+            duration_seconds=duration_seconds,
+            encrypted=True,
         )
 
     def assume_role(self) -> Dict[str, Any]:

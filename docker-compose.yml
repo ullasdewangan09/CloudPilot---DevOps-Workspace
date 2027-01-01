@@ -19,7 +19,9 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET:-cloudpilot_secret}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      ENABLE_MOCK_OAUTH: ${ENABLE_MOCK_OAUTH:-false}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
       API_BASE_URL: http://localhost:8000
@@ -44,10 +46,11 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET:-cloudpilot_secret}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
-      FERNET_KEY: ${FERNET_KEY:-9AHRW3AtKGsdZ6BIELRR4NjPRHFjOfRggwI9Tu0T9zI=}
+      FERNET_KEY: ${FERNET_KEY:?FERNET_KEY must be set}
       PORT: 8001
       API_BASE_URL: http://localhost:8001
     extra_hosts:
@@ -72,9 +75,10 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET:-cloudpilot_secret}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
-      FERNET_KEY: ${FERNET_KEY:-9AHRW3AtKGsdZ6BIELRR4NjPRHFjOfRggwI9Tu0T9zI=}
+      FERNET_KEY: ${FERNET_KEY:?FERNET_KEY must be set}
       WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-2.0}
       WORKER_HEARTBEAT_INTERVAL: ${WORKER_HEARTBEAT_INTERVAL:-15.0}
       WORKER_JOB_LEASE_SECONDS: ${WORKER_JOB_LEASE_SECONDS:-120}

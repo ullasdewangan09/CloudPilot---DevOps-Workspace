@@ -20,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.cache import cache_manager
+from app.core.security import encrypt_credential
 from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     CloudResource,
@@ -54,8 +55,8 @@ def aws_account(db, test_workspace):
         name="Topology AWS Account",
         account_id="111122223333",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::111122223333:role/CloudPilotTopoRole",
-        external_id="secret-ext-id-topo",
+        role_arn=encrypt_credential("arn:aws:iam::111122223333:role/CloudPilotTopoRole"),
+        external_id=encrypt_credential("secret-ext-id-topo"),
         status="active",
         is_active=True,
     )
@@ -73,8 +74,8 @@ def second_aws_account(db, test_workspace):
         name="Second AWS Account",
         account_id="444455556666",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::444455556666:role/SecondRole",
-        external_id="secret-ext-id-second",
+        role_arn=encrypt_credential("arn:aws:iam::444455556666:role/SecondRole"),
+        external_id=encrypt_credential("secret-ext-id-second"),
         status="active",
         is_active=True,
     )

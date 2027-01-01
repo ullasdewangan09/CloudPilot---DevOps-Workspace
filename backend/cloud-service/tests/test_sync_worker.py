@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import text
 
+from app.core.security import encrypt_credential
 from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     CloudResource,
@@ -67,8 +68,8 @@ def test_cloud_account(db, test_workspace):
         name="Production AWS Core",
         account_id="123456789012",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::123456789012:role/CloudPilotDiscoveryRole",
-        external_id="cloudpilot-secure-ext-id",
+        role_arn=encrypt_credential("arn:aws:iam::123456789012:role/CloudPilotDiscoveryRole"),
+        external_id=encrypt_credential("cloudpilot-secure-ext-id"),
         status="active",
         is_active=True,
         description="Production AWS environment"
@@ -88,8 +89,8 @@ def second_cloud_account(db, test_workspace):
         name="Staging AWS Core",
         account_id="987654321098",
         default_region="us-west-2",
-        role_arn="arn:aws:iam::987654321098:role/CloudPilotStagingRole",
-        external_id="cloudpilot-staging-ext-id",
+        role_arn=encrypt_credential("arn:aws:iam::987654321098:role/CloudPilotStagingRole"),
+        external_id=encrypt_credential("cloudpilot-staging-ext-id"),
         status="active",
         is_active=True,
         description="Staging AWS environment"

@@ -35,7 +35,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.core.database import get_db, Base
 from app.core.security import hash_password, create_access_token
-from app.models.user import User
+from app.models.user import OAuthExchangeCode, OAuthFlowState, User, UserSocialLink
 from app.models.workspace import Workspace, WorkspaceMember, WorkspaceAuditLog
 
 # Safety verification: ensure engine connects STRICTLY to cloudpilot_test
@@ -88,7 +88,7 @@ def clean_database():
         # Strictly assert DB name before TRUNCATE
         assert conn.execute(text("SELECT current_database();")).scalar() == "cloudpilot_test"
         conn.execute(text("""
-            TRUNCATE TABLE workspace_audit_logs, workspace_members, workspaces, users RESTART IDENTITY CASCADE;
+            TRUNCATE TABLE oauth_exchange_codes, oauth_flow_states, user_social_links, workspace_audit_logs, workspace_members, workspaces, users RESTART IDENTITY CASCADE;
         """))
         conn.commit()
 

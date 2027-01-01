@@ -21,6 +21,7 @@ import pytest
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from sqlalchemy import text
+from app.core.security import encrypt_credential
 from starlette.testclient import TestClient
 
 from app.core.logging import (
@@ -86,8 +87,8 @@ def test_cloud_account(db, test_workspace):
         name="Observability Production AWS",
         account_id="123456789012",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::123456789012:role/CloudPilotDiscoveryRole",
-        external_id="cloudpilot-secret-ext-id",
+        role_arn=encrypt_credential("arn:aws:iam::123456789012:role/CloudPilotDiscoveryRole"),
+        external_id=encrypt_credential("cloudpilot-secret-ext-id"),
         status="active",
         is_active=True,
         description="Production AWS for Observability Testing"

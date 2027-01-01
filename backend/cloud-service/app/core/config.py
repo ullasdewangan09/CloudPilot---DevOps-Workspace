@@ -19,23 +19,45 @@ load_dotenv(SERVICE_ROOT / ".env", override=True)
 
 def _required_env(name: str) -> str:
     value = os.getenv(name)
-    if not value:
+    if not value or not value.strip():
         raise RuntimeError(
             f"{name} is not set. Add it to {SERVICE_ROOT / '.env'} "
             "or export it before starting the cloud service."
         )
-    return value
+    return value.strip()
 
+
+def _required_fernet_key() -> str:
+    raw = (os.getenv("FERNET_KEY") or os.getenv("ENCRYPTION_KEY") or "").strip()
+    if not raw or raw in {"generate_with_cryptography_fernet_generate_key"}:
+        raise RuntimeError(
+            "FERNET_KEY (or ENCRYPTION_KEY) is not set. Provision a valid 32-byte URL-safe "
+            "base64 Fernet key via environment variables before starting the cloud service."
+        )
+    try:
+        from cryptography.fernet import Fernet
+        Fernet(raw.encode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            "FERNET_KEY is invalid. Expected a 32-byte URL-safe base64-encoded Fernet key."
+        ) from exc
+    return raw
+
+
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+TESTING = os.getenv("TESTING", "").lower() in ("true", "1", "yes")
 
 DATABASE_URL = os.getenv("TEST_DATABASE_URL") or _required_env("DATABASE_URL")
 JWT_SECRET = _required_env("JWT_SECRET")
+if JWT_SECRET in {"cloudpilot_secret", "change_this_secret_in_production", "replace_with_a_long_random_secret"} and not TESTING:
+    raise RuntimeError("JWT_SECRET uses an insecure placeholder value. Provision a cryptographically strong secret.")
 
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60))
 
 PORT = int(os.getenv("PORT", 8001))
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8001")
-FERNET_KEY = os.getenv("FERNET_KEY") or os.getenv("ENCRYPTION_KEY", "9AHRW3AtKGsdZ6BIELRR4NjPRHFjOfRggwI9Tu0T9zI=")
+FERNET_KEY = _required_fernet_key()
 
 # ── Redis Cache Configuration ────────────────────────────────────────────────
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")

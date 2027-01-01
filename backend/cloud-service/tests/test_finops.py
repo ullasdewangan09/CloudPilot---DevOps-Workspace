@@ -23,6 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.cache import cache_manager
+from app.core.security import encrypt_credential
 from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     Budget,
@@ -67,8 +68,8 @@ def finops_account(db, test_workspace):
         name="FinOps AWS Account",
         account_id="123456789012",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::123456789012:role/CloudPilotFinOpsRole",
-        external_id="super-secret-finops-ext-id",
+        role_arn=encrypt_credential("arn:aws:iam::123456789012:role/CloudPilotFinOpsRole"),
+        external_id=encrypt_credential("super-secret-finops-ext-id"),
         status="active",
         is_active=True,
     )
@@ -86,8 +87,8 @@ def second_finops_account(db, test_workspace):
         name="Second FinOps Account",
         account_id="888877776666",
         default_region="us-west-2",
-        role_arn="arn:aws:iam::888877776666:role/SecondFinOpsRole",
-        external_id="second-secret-finops-ext-id",
+        role_arn=encrypt_credential("arn:aws:iam::888877776666:role/SecondFinOpsRole"),
+        external_id=encrypt_credential("second-secret-finops-ext-id"),
         status="active",
         is_active=True,
     )

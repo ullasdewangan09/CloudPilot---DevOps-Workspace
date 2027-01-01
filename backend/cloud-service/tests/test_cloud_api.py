@@ -34,6 +34,7 @@ from unittest.mock import patch, MagicMock
 import pytest
 from sqlalchemy import text
 
+from app.core.security import encrypt_credential
 from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     CloudResource,
@@ -56,8 +57,8 @@ def active_account(db, test_workspace):
         name="Production AWS Infrastructure",
         account_id="123456789012",
         default_region="us-east-1",
-        role_arn="arn:aws:iam::123456789012:role/CloudPilotAccessRole",
-        external_id="secure-ext-id-12345",
+        role_arn=encrypt_credential("arn:aws:iam::123456789012:role/CloudPilotAccessRole"),
+        external_id=encrypt_credential("secure-ext-id-12345"),
         status="active",
         is_active=True,
         description="Core AWS account"
