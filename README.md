@@ -85,6 +85,9 @@ docker compose down
 
 ### 1. Auth Service
 ```bash
+# First apply unified database migrations from repo root:
+python -m alembic upgrade head
+
 cd backend/auth-service
 python -m venv .venv
 # Activate venv:
@@ -96,6 +99,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 python -m uvicorn app.main:app --reload --port 8000
 ```
+
+See [docs/DATABASE_MIGRATIONS.md](docs/DATABASE_MIGRATIONS.md) for Alembic migration, existing database adoption, and Docker `db-migrate` procedures.
 
 ### 2. Cloud Service
 ```bash

@@ -4,8 +4,10 @@ import uuid
 from pathlib import Path
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
-if str(SERVICE_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVICE_ROOT))
+REPO_ROOT = SERVICE_ROOT.parents[1]
+for p in (str(REPO_ROOT), str(SERVICE_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
 def get_test_db_url():
     if os.getenv("TEST_DATABASE_URL"):
@@ -35,8 +37,10 @@ from datetime import datetime, timezone, timedelta
 from jose import jwt
 
 from app.main import app
-from app.core.database import get_db, init_db
+from app.core.database import get_db
 from app.core.config import JWT_SECRET, JWT_ALGORITHM
+from alembic import command
+from backend.migrations.adopt import build_alembic_config
 
 def create_test_token(data: dict) -> str:
     to_encode = data.copy()
@@ -53,10 +57,17 @@ with test_engine.connect() as conn:
             "Must be 'cloudpilot_test'. Aborting all test operations."
         )
 
-# Initialize all cloud service tables (cloud_accounts, cloud_resources, cloud_sync_jobs) in isolated test DB
-init_db(target_engine=test_engine)
-
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def setup_test_database():
+    """Apply unified Alembic migrations to isolated cloudpilot_test before running tests."""
+    with test_engine.connect() as conn:
+        assert conn.execute(text("SELECT current_database();")).scalar() == "cloudpilot_test"
+    alembic_cfg = build_alembic_config(TEST_DB_URL)
+    command.upgrade(alembic_cfg, "head")
+    yield
 
 
 @pytest.fixture(autouse=True)

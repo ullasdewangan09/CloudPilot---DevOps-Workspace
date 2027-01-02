@@ -14,6 +14,8 @@ from sqlalchemy import (
     Boolean,
     UniqueConstraint,
     Index,
+    desc,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
@@ -156,6 +158,7 @@ class CloudResource(Base):
         ),
         Index("ix_cloud_resources_account_type", "cloud_account_id", "resource_type"),
         Index("ix_cloud_resources_last_discovered", "cloud_account_id", "resource_type", "last_discovered_at"),
+        Index("ix_cloud_resources_tags", "tags", postgresql_using="gin"),
         {"extend_existing": True}
     )
 
@@ -163,7 +166,7 @@ class CloudResource(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True
+        server_default=text("gen_random_uuid()"),
     )
 
     # Cloud account this resource belongs to (FK references cloud_accounts.id)
@@ -171,7 +174,6 @@ class CloudResource(Base):
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     # Workspace this resource belongs to (FK references workspaces.id for tenant isolation)
@@ -187,28 +189,25 @@ class CloudResource(Base):
         String(30),
         nullable=False,
         default="aws",
-        index=True
+        server_default=text("'aws'"),
     )
 
     # Normalized resource type (ec2_instance, s3_bucket, vpc, etc.)
     resource_type = Column(
         String(50),
         nullable=False,
-        index=True
     )
 
     # Native provider identifier (e.g., i-0123456789abcdef0, my-bucket, vpc-12345)
     provider_resource_id = Column(
         String(255),
         nullable=False,
-        index=True
     )
 
     # Human-readable name or Tag:Name
     name = Column(
         String(255),
         nullable=True,
-        index=True
     )
 
     # Cloud region (e.g., us-east-1, global)
@@ -223,6 +222,7 @@ class CloudResource(Base):
         String(50),
         nullable=False,
         default="unknown",
+        server_default=text("'unknown'"),
         index=True
     )
 
@@ -248,6 +248,7 @@ class CloudResource(Base):
         Boolean,
         nullable=False,
         default=False,
+        server_default=text("false"),
         index=True
     )
 
@@ -296,7 +297,9 @@ class CloudSyncJob(Base):
     """
     __tablename__ = "cloud_sync_jobs"
     __table_args__ = (
-        Index("ix_cloud_sync_jobs_account_started", "cloud_account_id", "started_at"),
+        Index("ix_cloud_sync_jobs_account_started", "cloud_account_id", desc("started_at")),
+        Index("ix_cloud_sync_jobs_pending_claim", "status", "next_retry_at", postgresql_where=text("status = 'pending'")),
+        Index("ix_cloud_sync_jobs_running_heartbeat", "status", "heartbeat_at", postgresql_where=text("status = 'running'")),
         {"extend_existing": True}
     )
 
@@ -304,7 +307,7 @@ class CloudSyncJob(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True
+        server_default=text("gen_random_uuid()"),
     )
 
     # Cloud account targeted by this synchronization job
@@ -312,7 +315,6 @@ class CloudSyncJob(Base):
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     # Workspace this synchronization job belongs to
@@ -328,7 +330,6 @@ class CloudSyncJob(Base):
         Integer,
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
-        index=True
     )
 
     # Operational status: pending, running, completed, partial_failure, failed
@@ -336,6 +337,7 @@ class CloudSyncJob(Base):
         String(30),
         nullable=False,
         default=SyncStatus.PENDING,
+        server_default=text("'pending'"),
         index=True
     )
 
@@ -344,32 +346,36 @@ class CloudSyncJob(Base):
         String(30),
         nullable=False,
         default=SyncType.FULL,
-        index=True
+        server_default=text("'full'"),
     )
 
     # Resource counts
     total_resources = Column(
         Integer,
         nullable=False,
-        default=0
+        default=0,
+        server_default=text("0"),
     )
 
     discovered_resources = Column(
         Integer,
         nullable=False,
-        default=0
+        default=0,
+        server_default=text("0"),
     )
 
     updated_resources = Column(
         Integer,
         nullable=False,
-        default=0
+        default=0,
+        server_default=text("0"),
     )
 
     deleted_resources = Column(
         Integer,
         nullable=False,
-        default=0
+        default=0,
+        server_default=text("0"),
     )
 
     # Breakdown summary: e.g. {"ec2": 10, "s3": 4, "vpc": 2, "rds": 1}
@@ -392,7 +398,6 @@ class CloudSyncJob(Base):
     worker_id = Column(
         String(100),
         nullable=True,
-        index=True
     )
 
     lease_token = Column(
@@ -424,13 +429,11 @@ class CloudSyncJob(Base):
     heartbeat_at = Column(
         DateTime(timezone=True),
         nullable=True,
-        index=True
     )
 
     next_retry_at = Column(
         DateTime(timezone=True),
         nullable=True,
-        index=True
     )
 
     # Job lifecycle timestamps
@@ -468,17 +471,22 @@ class CloudWorkerHeartbeat(Base):
     liveness/heartbeat freshness in PostgreSQL (Phase 3B.8.1).
     """
     __tablename__ = "cloud_worker_heartbeats"
+    __table_args__ = (
+        Index("ix_cloud_worker_heartbeats_status", "status"),
+        Index("ix_cloud_worker_heartbeats_last_heartbeat", "last_heartbeat_at"),
+        {"extend_existing": True}
+    )
 
     worker_id = Column(
         String(100),
         primary_key=True,
-        index=True
     )
 
     status = Column(
         String(50),
         nullable=False,
-        default="active"  # "active", "idle", "busy", "stopping", "stopped"
+        default="active",  # "active", "idle", "busy", "stopping", "stopped"
+        server_default=text("'active'"),
     )
 
     hostname = Column(
@@ -563,41 +571,36 @@ class CloudResourceRelationship(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True
+        server_default=text("gen_random_uuid()"),
     )
 
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     source_resource_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_resources.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     target_resource_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_resources.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     relationship_type = Column(
         String(64),
         nullable=False,
-        index=True
     )
 
     created_at = Column(
@@ -665,28 +668,25 @@ class CloudInfrastructureInsight(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True
+        server_default=text("gen_random_uuid()"),
     )
 
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     resource_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_resources.id", ondelete="CASCADE"),
         nullable=True,
-        index=True
     )
 
     insight_key = Column(
@@ -697,20 +697,18 @@ class CloudInfrastructureInsight(Base):
     category = Column(
         String(50),
         nullable=False,
-        index=True
     )
 
     severity = Column(
         String(20),
         nullable=False,
-        index=True
     )
 
     status = Column(
         String(20),
         nullable=False,
         default=InsightStatus.ACTIVE.value,
-        index=True
+        server_default=text("'active'"),
     )
 
     title = Column(
@@ -811,28 +809,25 @@ class CloudSecurityFinding(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True
+        server_default=text("gen_random_uuid()"),
     )
 
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True
     )
 
     resource_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_resources.id", ondelete="CASCADE"),
         nullable=True,
-        index=True
     )
 
     finding_key = Column(
@@ -843,39 +838,37 @@ class CloudSecurityFinding(Base):
     rule_id = Column(
         String(32),
         nullable=False,
-        index=True
     )
 
     rule_version = Column(
         String(20),
         nullable=False,
-        default="1.0.0"
+        default="1.0.0",
+        server_default=text("'1.0.0'"),
     )
 
     category = Column(
         String(50),
         nullable=False,
-        index=True
     )
 
     classification = Column(
         String(40),
         nullable=False,
         default=SecurityClassification.CONFIRMED_MISCONFIGURATION.value,
-        index=True
+        server_default=text("'confirmed_misconfiguration'"),
     )
 
     severity = Column(
         String(20),
         nullable=False,
-        index=True
     )
 
     status = Column(
         String(20),
         nullable=False,
         default=InsightStatus.ACTIVE.value,
-        index=True
+        server_default=text("'active'"),
     )
 
     title = Column(
@@ -974,36 +967,34 @@ class CloudCostRecord(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True,
+        server_default=text("gen_random_uuid()"),
     )
 
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
 
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
 
     billing_period_start = Column(Date, nullable=False)
     billing_period_end = Column(Date, nullable=False)
-    usage_date = Column(Date, nullable=False, index=True)
-    granularity = Column(String(20), nullable=False, default=CostGranularity.DAILY.value)
-    service = Column(String(255), nullable=False, index=True)
-    region = Column(String(64), nullable=False, default="unattributed")
-    usage_type = Column(String(255), nullable=False, default="ALL")
-    currency = Column(String(10), nullable=False, default="USD")
+    usage_date = Column(Date, nullable=False)
+    granularity = Column(String(20), nullable=False, default=CostGranularity.DAILY.value, server_default=text("'DAILY'"))
+    service = Column(String(255), nullable=False)
+    region = Column(String(64), nullable=False, default="unattributed", server_default=text("'unattributed'"))
+    usage_type = Column(String(255), nullable=False, default="ALL", server_default=text("'ALL'"))
+    currency = Column(String(10), nullable=False, default="USD", server_default=text("'USD'"))
 
     unblended_cost = Column(Numeric(18, 6), nullable=False)
     amortized_cost = Column(Numeric(18, 6), nullable=True)
-    estimated = Column(Boolean, nullable=False, default=False)
-    source = Column(String(50), nullable=False, default="aws_cost_explorer")
+    estimated = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    source = Column(String(50), nullable=False, default="aws_cost_explorer", server_default=text("'aws_cost_explorer'"))
 
     ingestion_timestamp = Column(
         DateTime(timezone=True),
@@ -1039,7 +1030,7 @@ class CostSyncJob(Base):
     """
     __tablename__ = "cost_sync_jobs"
     __table_args__ = (
-        Index("ix_cost_sync_jobs_acct_started", "cloud_account_id", "started_at"),
+        Index("ix_cost_sync_jobs_acct_started", "cloud_account_id", desc("started_at")),
         Index("ix_cost_sync_jobs_pending", "status", "next_retry_at"),
         {"extend_existing": True},
     )
@@ -1048,42 +1039,39 @@ class CostSyncJob(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True,
+        server_default=text("gen_random_uuid()"),
     )
 
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
 
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
 
     triggered_by_user_id = Column(
         Integer,
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
 
     status = Column(
         String(30),
         nullable=False,
         default=SyncStatus.PENDING.value,
-        index=True,
+        server_default=text("'pending'"),
     )
 
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
-    granularity = Column(String(20), nullable=False, default=CostGranularity.DAILY.value)
+    granularity = Column(String(20), nullable=False, default=CostGranularity.DAILY.value, server_default=text("'DAILY'"))
 
-    records_ingested = Column(Integer, nullable=False, default=0)
+    records_ingested = Column(Integer, nullable=False, default=0, server_default=text("0"))
 
     missing_dates = Column(
         JSONB,
@@ -1106,11 +1094,11 @@ class CostSyncJob(Base):
         server_default="[]",
     )
 
-    worker_id = Column(String(100), nullable=True, index=True)
-    lease_token = Column(String(100), nullable=True, index=True)
-    correlation_id = Column(String(100), nullable=True, index=True)
-    retry_count = Column(Integer, nullable=False, default=0)
-    max_retries = Column(Integer, nullable=False, default=3)
+    worker_id = Column(String(100), nullable=True)
+    lease_token = Column(String(100), nullable=True)
+    correlation_id = Column(String(100), nullable=True)
+    retry_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    max_retries = Column(Integer, nullable=False, default=3, server_default=text("3"))
     heartbeat_at = Column(DateTime(timezone=True), nullable=True)
     next_retry_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -1165,21 +1153,19 @@ class Budget(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True,
+        server_default=text("gen_random_uuid()"),
     )
 
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
 
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=True,
-        index=True,
     )
 
     created_by_user_id = Column(
@@ -1190,11 +1176,11 @@ class Budget(Base):
 
     budget_name = Column(String(150), nullable=False)
     amount = Column(Numeric(18, 6), nullable=False)
-    currency = Column(String(10), nullable=False, default="USD")
-    period = Column(String(20), nullable=False, default=BudgetPeriod.MONTHLY.value)
-    threshold_percent = Column(Numeric(5, 2), nullable=False, default=80.00)
-    critical_threshold_percent = Column(Numeric(5, 2), nullable=False, default=95.00)
-    enabled = Column(Boolean, nullable=False, default=True, index=True)
+    currency = Column(String(10), nullable=False, default="USD", server_default=text("'USD'"))
+    period = Column(String(20), nullable=False, default=BudgetPeriod.MONTHLY.value, server_default=text("'monthly'"))
+    threshold_percent = Column(Numeric(5, 2), nullable=False, default=80.00, server_default=text("80.00"))
+    critical_threshold_percent = Column(Numeric(5, 2), nullable=False, default=95.00, server_default=text("95.00"))
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text("true"))
 
     created_at = Column(
         DateTime(timezone=True),
@@ -1229,51 +1215,48 @@ class InfrastructureAuditRun(Base):
         {"extend_existing": True},
     )
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()"))
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     sync_job_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_sync_jobs.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     triggered_by_user_id = Column(
         Integer,
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
-    trigger_source = Column(String(32), nullable=False, default=AuditTriggerSource.SYNC_PIPELINE.value)
-    status = Column(String(30), nullable=False, default=SyncStatus.PENDING.value, index=True)
+    trigger_source = Column(String(32), nullable=False, default=AuditTriggerSource.SYNC_PIPELINE.value, server_default=text("'sync_pipeline'"))
+    status = Column(String(30), nullable=False, default=SyncStatus.PENDING.value, server_default=text("'pending'"))
 
-    scopes_evaluated = Column(JSONB, nullable=False, default=list)
-    scopes_failed = Column(JSONB, nullable=False, default=list)
+    scopes_evaluated = Column(JSONB, nullable=False, default=list, server_default="[]")
+    scopes_failed = Column(JSONB, nullable=False, default=list, server_default="[]")
 
-    resources_evaluated = Column(Integer, nullable=False, default=0)
-    added_count = Column(Integer, nullable=False, default=0)
-    removed_count = Column(Integer, nullable=False, default=0)
-    modified_count = Column(Integer, nullable=False, default=0)
-    unchanged_count = Column(Integer, nullable=False, default=0)
+    resources_evaluated = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    added_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    removed_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    modified_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    unchanged_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
 
-    error_details = Column(JSONB, nullable=False, default=list)
-    summary = Column(JSONB, nullable=False, default=dict)
+    error_details = Column(JSONB, nullable=False, default=list, server_default="[]")
+    summary = Column(JSONB, nullable=False, default=dict, server_default="{}")
 
-    worker_id = Column(String(128), nullable=True, index=True)
+    worker_id = Column(String(128), nullable=True)
     lease_token = Column(String(64), nullable=True)
-    correlation_id = Column(String(64), nullable=True, index=True)
+    correlation_id = Column(String(64), nullable=True)
 
-    retry_count = Column(Integer, nullable=False, default=0)
-    max_retries = Column(Integer, nullable=False, default=3)
+    retry_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    max_retries = Column(Integer, nullable=False, default=3, server_default=text("3"))
 
     heartbeat_at = Column(DateTime(timezone=True), nullable=True)
     next_retry_at = Column(DateTime(timezone=True), nullable=True)
@@ -1310,36 +1293,33 @@ class InfrastructureResourceSnapshot(Base):
         {"extend_existing": True},
     )
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()"))
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     resource_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_resources.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
-    provider = Column(String(30), nullable=False, default="aws")
-    resource_type = Column(String(64), nullable=False, index=True)
-    region = Column(String(100), nullable=False, index=True)
+    provider = Column(String(30), nullable=False, default="aws", server_default=text("'aws'"))
+    resource_type = Column(String(64), nullable=False)
+    region = Column(String(100), nullable=False)
     provider_resource_id = Column(String(255), nullable=False)
     name = Column(String(255), nullable=True)
 
-    snapshot_state = Column(String(20), nullable=False, default=SnapshotState.PRESENT.value, index=True)
-    resource_status = Column(String(64), nullable=False, default="unknown")
-    tags = Column(JSONB, nullable=False, default=dict)
-    normalized_config = Column(JSONB, nullable=False, default=dict)
-    config_fingerprint = Column(String(64), nullable=False, index=True)
+    snapshot_state = Column(String(20), nullable=False, default=SnapshotState.PRESENT.value, server_default=text("'present'"))
+    resource_status = Column(String(64), nullable=False, default="unknown", server_default=text("'unknown'"))
+    tags = Column(JSONB, nullable=False, default=dict, server_default="{}")
+    normalized_config = Column(JSONB, nullable=False, default=dict, server_default="{}")
+    config_fingerprint = Column(String(64), nullable=False)
 
     last_audit_run_id = Column(
         UUID(as_uuid=True),
@@ -1385,53 +1365,48 @@ class InfrastructureDriftEvent(Base):
         {"extend_existing": True},
     )
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()"))
     audit_run_id = Column(
         UUID(as_uuid=True),
         ForeignKey("infrastructure_audit_runs.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     cloud_account_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     workspace_id = Column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     resource_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_resources.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     sync_job_id = Column(
         UUID(as_uuid=True),
         ForeignKey("cloud_sync_jobs.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
-    resource_type = Column(String(64), nullable=False, index=True)
-    region = Column(String(100), nullable=False, index=True)
-    provider_resource_id = Column(String(255), nullable=False, index=True)
+    resource_type = Column(String(64), nullable=False)
+    region = Column(String(100), nullable=False)
+    provider_resource_id = Column(String(255), nullable=False)
     resource_name = Column(String(255), nullable=True)
 
-    change_type = Column(String(32), nullable=False, index=True)
-    severity = Column(String(30), nullable=False, default=InsightSeverity.MEDIUM.value, index=True)
+    change_type = Column(String(32), nullable=False)
+    severity = Column(String(30), nullable=False, default=InsightSeverity.MEDIUM.value, server_default=text("'medium'"))
 
     previous_fingerprint = Column(String(64), nullable=True)
     current_fingerprint = Column(String(64), nullable=True)
-    changed_fields = Column(JSONB, nullable=False, default=list)
+    changed_fields = Column(JSONB, nullable=False, default=list, server_default="[]")
     before_state = Column(JSONB, nullable=True)
     after_state = Column(JSONB, nullable=True)
     summary = Column(Text, nullable=False)
 
-    detected_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
+    detected_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     account = relationship(

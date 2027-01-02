@@ -2,10 +2,12 @@ import os
 import sys
 from pathlib import Path
 
-# Add service directory to sys.path
+# Add service directory and repository root to sys.path
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
-if str(SERVICE_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVICE_ROOT))
+REPO_ROOT = SERVICE_ROOT.parents[1]
+for p in (str(REPO_ROOT), str(SERVICE_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
 def get_test_db_url():
     if os.getenv("TEST_DATABASE_URL"):
@@ -33,10 +35,12 @@ from sqlalchemy.orm import sessionmaker
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.core.database import get_db, Base
+from app.core.database import get_db
 from app.core.security import hash_password, create_access_token
 from app.models.user import OAuthExchangeCode, OAuthFlowState, User, UserSocialLink
 from app.models.workspace import Workspace, WorkspaceMember, WorkspaceAuditLog
+from backend.migrations.adopt import build_alembic_config
+from alembic import command
 
 # Safety verification: ensure engine connects STRICTLY to cloudpilot_test
 test_engine = create_engine(TEST_DB_URL, pool_pre_ping=True)
@@ -53,30 +57,12 @@ TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_
 
 @pytest.fixture(scope="session", autouse=True)
 def setup_test_database():
-    """Ensure all required tables exist in cloudpilot_test before running any tests."""
+    """Apply unified Alembic migrations to isolated cloudpilot_test before running any tests."""
     with test_engine.connect() as conn:
         assert conn.execute(text("SELECT current_database();")).scalar() == "cloudpilot_test"
-    
-    Base.metadata.create_all(bind=test_engine)
-    with test_engine.connect() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS cloud_accounts (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-                provider VARCHAR(30) NOT NULL,
-                name VARCHAR(100) NOT NULL,
-                account_id VARCHAR(255),
-                default_region VARCHAR(100),
-                role_arn TEXT,
-                external_id TEXT,
-                status VARCHAR(30) NOT NULL DEFAULT 'pending',
-                is_active BOOLEAN NOT NULL DEFAULT TRUE,
-                description TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            );
-        """))
-        conn.commit()
+
+    alembic_cfg = build_alembic_config(TEST_DB_URL)
+    command.upgrade(alembic_cfg, "head")
     yield
 
 

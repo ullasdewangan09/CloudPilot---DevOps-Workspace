@@ -100,6 +100,40 @@ pytest backend/auth-service/tests --cov=app --cov-report=term-missing
 pytest backend/cloud-service/tests --cov=app --cov-report=term-missing
 
 -------------------------------------------------------------------------------
+4B. UNIFIED DATABASE MIGRATIONS (ALEMBIC - PHASE 3D.2C)
+-------------------------------------------------------------------------------
+# See docs/DATABASE_MIGRATIONS.md for full adoption, expand-contract & rollback guide.
+
+# Inspect database schema adoption state (read-only):
+python scripts/db_migrate.py status
+
+# Apply all unified Auth + Cloud Alembic migrations to head:
+python -m alembic upgrade head
+
+# Verify live PostgreSQL schema has zero drift vs SQLAlchemy ORM models:
+python -m alembic check
+
+# Inspect active revision & history:
+python -m alembic current
+python -m alembic history --verbose
+
+# Safely adopt an existing untracked or partial PostgreSQL database (never drops rows):
+python scripts/db_migrate.py adopt --dry-run
+python scripts/db_migrate.py adopt --reconcile-partial --dry-run
+python scripts/db_migrate.py adopt --reconcile-partial
+
+# Roll back one revision (or emit static SQL for review):
+python -m alembic downgrade -1
+python -m alembic upgrade head --sql
+
+# Docker Compose one-shot migration gate (runs automatically before services start):
+docker compose run --rm db-migrate python scripts/db_migrate.py status
+docker compose up --build -d
+
+# Run Alembic migration & database adoption test suite (cloudpilot_test):
+pytest backend/cloud-service/tests/test_alembic_migrations.py -v
+
+-------------------------------------------------------------------------------
 5. AWS STS ASSUMEROLE INTEGRATION (PHASE 3B.1)
 -------------------------------------------------------------------------------
 # Purpose: Ephemeral cross-account STS AssumeRole with CallerIdentity validation.

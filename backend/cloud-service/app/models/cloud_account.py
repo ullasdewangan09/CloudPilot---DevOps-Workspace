@@ -1,6 +1,6 @@
 import uuid
 from sqlalchemy import (
-    Column, DateTime, ForeignKey, Integer, String, Text, Boolean, Enum
+    Column, DateTime, ForeignKey, Integer, String, Text, Boolean, Enum, text
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
@@ -36,7 +36,7 @@ class CloudAccount(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-        index=True
+        server_default=text("gen_random_uuid()"),
     )
 
     # Workspace this cloud account belongs to (FK references workspaces.id)
@@ -88,13 +88,15 @@ class CloudAccount(Base):
     status = Column(
         String(30),
         nullable=False,
-        default=AccountStatus.PENDING
+        default=AccountStatus.PENDING,
+        server_default=text("'pending'")
     )
 
     # Soft delete flag — inactive accounts are hidden from standard listing
     is_active = Column(
         Boolean,
         default=True,
+        server_default=text("true"),
         nullable=False,
         index=True
     )
@@ -108,11 +110,13 @@ class CloudAccount(Base):
     # Timestamps
     created_at = Column(
         DateTime(timezone=True),
+        nullable=False,
         server_default=func.now()
     )
 
     updated_at = Column(
         DateTime(timezone=True),
+        nullable=False,
         server_default=func.now(),
         onupdate=func.now()
     )

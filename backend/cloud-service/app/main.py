@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.core.config import METRICS_ENABLED
-from app.core.database import init_db, SessionLocal
+from app.core.database import SessionLocal
 from app.core.cache import cache_manager
 from app.core.logging import setup_logging, get_logger
 from app.core.correlation import CorrelationMiddleware
@@ -18,14 +18,9 @@ from app.api.security import router as security_router
 from app.api.finops import router as finops_router
 from app.api.audit import router as audit_router
 
-# Initialize structured logging and database tables
+# Initialize structured logging (database schema is managed externally via Alembic)
 setup_logging()
 logger = get_logger("cloudpilot.main")
-
-try:
-    init_db()
-except Exception as exc:
-    logger.warning(f"Database schema initialization warning: {exc}")
 
 app = FastAPI(
     title="CloudPilot Cloud Service",

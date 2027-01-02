@@ -4,9 +4,6 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.auth import router as auth_router
 from app.api.workspaces import router as workspace_router
-from app.core.database import init_db
-
-init_db()
 
 app = FastAPI(
     title="CloudPilot Backend",

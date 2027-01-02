@@ -30,7 +30,7 @@ from app.core.config import (
     WORKER_JOB_LEASE_SECONDS,
     WORKER_GRACEFUL_SHUTDOWN_TIMEOUT,
 )
-from app.core.database import SessionLocal, init_db
+from app.core.database import SessionLocal
 from app.core.logging import (
     get_logger,
     setup_logging,
@@ -617,12 +617,6 @@ class CloudSyncWorker:
             f"CloudPilot Sync Worker '{self.worker_id}' started. "
             f"Poll interval: {self.poll_interval}s, Lease: {self.lease_seconds}s"
         )
-
-        # Ensure database tables and migrations are initialized
-        try:
-            init_db()
-        except Exception as exc:
-            logger.warning(f"Worker database init warning (schema may already be ready): {exc}")
 
         while self.is_running:
             try:
