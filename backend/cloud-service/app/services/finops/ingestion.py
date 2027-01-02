@@ -198,11 +198,12 @@ class CostSyncJobQueue:
                 clauses.append("lease_token = :lease_token")
                 params["lease_token"] = lease_token
 
+            # Parameterized update over static column predicates
             stmt = text(f"""
                 UPDATE cost_sync_jobs
                 SET heartbeat_at = :now, updated_at = :now
                 WHERE {' AND '.join(clauses)}
-            """)
+            """)  # nosec B608
             res = db.execute(stmt, params)
             db.commit()
             return bool(res.rowcount and res.rowcount > 0)

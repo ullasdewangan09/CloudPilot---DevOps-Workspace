@@ -131,6 +131,14 @@ class CloudSyncWorker:
                         lease_token=lease_token
                     )
                     if updated:
+                        JobQueueService.record_worker_heartbeat(
+                            db=db,
+                            worker_id=self.worker_id,
+                            hostname=socket.gethostname(),
+                            pid=os.getpid(),
+                            current_job_id=job_id,
+                            status="busy",
+                        )
                         logger.debug(f"Heartbeat pulsed for job {job_id} by {self.worker_id}")
                     else:
                         logger.warning(
@@ -391,6 +399,14 @@ class CloudSyncWorker:
                         worker_id=self.worker_id,
                         lease_token=lease_token,
                     )
+                    JobQueueService.record_worker_heartbeat(
+                        db=db,
+                        worker_id=self.worker_id,
+                        hostname=socket.gethostname(),
+                        pid=os.getpid(),
+                        current_job_id=job_id,
+                        status="busy",
+                    )
                 finally:
                     db.close()
             except Exception as exc:
@@ -506,6 +522,14 @@ class CloudSyncWorker:
                         job_id=audit_run_id,
                         worker_id=self.worker_id,
                         lease_token=lease_token,
+                    )
+                    JobQueueService.record_worker_heartbeat(
+                        db=db,
+                        worker_id=self.worker_id,
+                        hostname=socket.gethostname(),
+                        pid=os.getpid(),
+                        current_job_id=audit_run_id,
+                        status="busy",
                     )
                 finally:
                     db.close()

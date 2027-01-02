@@ -1,12 +1,44 @@
+networks:
+  cloudpilot-internal:
+    driver: bridge
+
+volumes:
+  cloudpilot_pg_data:
+
 services:
 
-  redis:
-    image: redis:7
+  postgres:
+    image: postgres:16-alpine
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    networks:
+      - cloudpilot-internal
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cloudpilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-CloudPilot}
+    volumes:
+      - cloudpilot_pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cloudpilot} -d ${POSTGRES_DB:-CloudPilot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - cloudpilot-internal
+    # Ephemeral cache-aside configuration: authoritative state lives in PostgreSQL,
+    # so AOF persistence is disabled and memory is bounded via LRU eviction.
+    command:
+      - "sh"
+      - "-c"
+      - "exec redis-server --requirepass \"$REDIS_PASSWORD\" --appendonly no --save \"\" --maxmemory 256mb --maxmemory-policy allkeys-lru"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -16,80 +48,103 @@ services:
       context: .
       dockerfile: backend/migrations/Dockerfile
     command: ["python", "-m", "alembic", "upgrade", "head"]
+    networks:
+      - cloudpilot-internal
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-cloudpilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-CloudPilot}}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: "no"
 
   auth-service:
     build: ./backend/auth-service
     restart: unless-stopped
+    networks:
+      - cloudpilot-internal
     env_file:
       - ./backend/auth-service/.env
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-cloudpilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-CloudPilot}}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       ENVIRONMENT: ${ENVIRONMENT:-development}
       ENABLE_MOCK_OAUTH: ${ENABLE_MOCK_OAUTH:-false}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
-      API_BASE_URL: http://localhost:8000
+      API_BASE_URL: ${API_BASE_URL:-http://localhost:8080}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:8080}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       db-migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/health\")'"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)\""]
       interval: 15s
       timeout: 5s
+      start_period: 15s
       retries: 3
 
   cloud-service:
     build: ./backend/cloud-service
     restart: unless-stopped
+    networks:
+      - cloudpilot-internal
     env_file:
       - ./backend/cloud-service/.env
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-cloudpilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-CloudPilot}}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       ENVIRONMENT: ${ENVIRONMENT:-development}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
       FERNET_KEY: ${FERNET_KEY:?FERNET_KEY must be set}
       PORT: 8001
-      API_BASE_URL: http://localhost:8001
+      API_BASE_URL: ${CLOUD_API_BASE_URL:-http://localhost:8080}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:8080}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    ports:
-      - "8001:8001"
+    expose:
+      - "8001"
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       db-migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8001/health\")'"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health/ready', timeout=3)\""]
       interval: 15s
       timeout: 5s
+      start_period: 15s
       retries: 3
 
   cloud-sync-worker:
     build: ./backend/cloud-service
     command: ["python", "-m", "app.workers.sync_worker"]
     restart: unless-stopped
+    networks:
+      - cloudpilot-internal
     env_file:
       - ./backend/cloud-service/.env
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@host.docker.internal:5432/CloudPilot}
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-cloudpilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-CloudPilot}}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       ENVIRONMENT: ${ENVIRONMENT:-development}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
@@ -98,10 +153,40 @@ services:
       WORKER_HEARTBEAT_INTERVAL: ${WORKER_HEARTBEAT_INTERVAL:-15.0}
       WORKER_JOB_LEASE_SECONDS: ${WORKER_JOB_LEASE_SECONDS:-120}
       WORKER_MAX_ATTEMPTS: ${WORKER_MAX_ATTEMPTS:-3}
+      WORKER_STALE_THRESHOLD_SECONDS: ${WORKER_STALE_THRESHOLD_SECONDS:-120}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       db-migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.workers.healthcheck"]
+      interval: 20s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  api-gateway:
+    build: ./backend/api-gateway
+    restart: unless-stopped
+    networks:
+      - cloudpilot-internal
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      cloud-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

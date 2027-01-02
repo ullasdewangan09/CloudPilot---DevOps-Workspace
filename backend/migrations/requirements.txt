@@ -1,0 +1,8 @@
+SQLAlchemy==2.0.51
+alembic==1.20.1
+psycopg2-binary==2.9.12
+python-dotenv==1.2.2
+Mako==1.4.3
+MarkupSafe==3.0.4
+greenlet==3.5.4
+typing_extensions==4.16.0

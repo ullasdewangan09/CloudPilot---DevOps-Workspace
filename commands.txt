@@ -17,17 +17,25 @@ py -m uvicorn app.main:app --reload --port 8001
 -------------------------------------------------------------------------------
 2. STARTING VIA DOCKER COMPOSE (RECOMMENDED CONTAINER MODE)
 -------------------------------------------------------------------------------
-# Start all microservices (requires JWT_SECRET and FERNET_KEY in env/.env):
+# Requires POSTGRES_PASSWORD, REDIS_PASSWORD, JWT_SECRET, and FERNET_KEY in env/.env.
+# Exposes single Nginx API Gateway at http://localhost:8080 (internal services not exposed).
 docker compose up -d
 
-# Build and start containers:
+# Build and start containers (runs db-migrate -> services -> api-gateway):
 docker compose up --build -d
 
-# View live container status:
+# Validate Compose configuration:
+docker compose config -q
+
+# View live container status & healthchecks:
 docker compose ps
 
 # View live container logs:
-docker compose logs -f cloud-service
+docker compose logs -f cloud-service api-gateway
+
+# PostgreSQL Backup & Restore (Compose Postgres service):
+# docker compose exec -T postgres pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" > cloudpilot_backup.dump
+# docker compose exec -T postgres pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists < cloudpilot_backup.dump
 
 -------------------------------------------------------------------------------
 3. STOPPING THE PLATFORM
@@ -95,6 +103,14 @@ pytest backend/cloud-service/tests/test_finops.py -v
 
 # Measure coverage for Auth Service:
 pytest backend/auth-service/tests --cov=app --cov-report=term-missing
+
+# Phase 3D.2D Infrastructure, Docker, Gateway & Observability Verification:
+pytest backend/auth-service/tests/test_observability_and_health.py -v
+pytest backend/cloud-service/tests/test_deployment_hardening.py -v
+ruff check backend/auth-service/app backend/cloud-service/app backend/migrations scripts
+mypy
+bandit -r backend/auth-service/app backend/cloud-service/app backend/migrations scripts -c pyproject.toml -ll -q
+pip-audit -r backend/auth-service/requirements.txt -r backend/cloud-service/requirements.txt --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325
 
 # Measure coverage for Cloud Service:
 pytest backend/cloud-service/tests --cov=app --cov-report=term-missing
@@ -491,6 +507,13 @@ http://localhost:8001/docs
 
 # Auth Web Login Portal:
 http://localhost:8000/login
+
+# Auth Service Observability, Health & Readiness (Direct or via Gateway http://localhost:8080/health/auth):
+curl http://localhost:8000/health/live
+curl http://localhost:8000/health/ready
+curl http://localhost:8080/health
+curl http://localhost:8080/health/auth
+curl http://localhost:8080/health/cloud
 
 # Cloud Service Health Check Endpoint:
 http://localhost:8001/health

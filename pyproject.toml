@@ -1,0 +1,26 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# Enforce syntax, undefined-name, and AST correctness errors repo-wide
+select = ["E9", "F63", "F7", "F82"]
+ignore = ["E712"]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/migrations/**/*.py" = ["E4", "E7", "E9", "F", "I001"]
+"scripts/**/*.py" = ["E4", "E7", "E9", "F", "I001"]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+ignore_missing_imports = true
+follow_imports = "silent"
+files = [
+    "backend/migrations/metadata.py",
+    "backend/migrations/adopt.py",
+    "scripts/db_migrate.py",
+]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "venv"]

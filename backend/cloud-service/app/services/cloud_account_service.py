@@ -290,6 +290,7 @@ def delete_cloud_account(
         ("cost_sync_jobs", "error_details"),
         ("infrastructure_audit_runs", "error_details"),
     ):
+        # Static table/column tuple literals only; user input never interpolated
         db.execute(
             text(f"""
                 UPDATE {tbl}
@@ -299,7 +300,7 @@ def delete_cloud_account(
                     updated_at = :now
                 WHERE cloud_account_id = :account_id
                   AND status = 'pending'
-            """),
+            """),  # nosec B608
             {
                 "now": now_utc,
                 "account_id": account.id,

@@ -1,9 +1,17 @@
 import os
-from fastapi import FastAPI
+from fastapi import FastAPI, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+
 from app.api.auth import router as auth_router
 from app.api.workspaces import router as workspace_router
+from app.core.correlation import CorrelationMiddleware
+from app.core.database import SessionLocal
+from app.core.logging import get_logger, setup_logging
+
+setup_logging()
+logger = get_logger("cloudpilot.auth.main")
 
 app = FastAPI(
     title="CloudPilot Backend",
@@ -14,7 +22,7 @@ app = FastAPI(
 # Configure CORS Middleware with explicit origins for secure credential handling
 cors_origins_env = os.getenv(
     "CORS_ORIGINS",
-    "http://localhost:3000,http://localhost:8000,http://localhost:8001,http://127.0.0.1:3000,http://127.0.0.1:8000,http://127.0.0.1:8001"
+    "http://localhost:3000,http://localhost:8000,http://localhost:8001,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:8000,http://127.0.0.1:8001,http://127.0.0.1:8080"
 )
 allowed_origins = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip()]
 
@@ -25,6 +33,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(CorrelationMiddleware)
 
 @app.get("/")
 def root():
@@ -596,10 +605,68 @@ def login_page():
 
 
 
-@app.get("/health")
-def health_check():
+@app.get("/health/live", tags=["Health"])
+def liveness_check():
+    """Liveness probe verifying auth-service process responsiveness."""
     return {
-        "status": "healthy"
+        "status": "alive",
+        "service": "auth-service",
+    }
+
+
+@app.get("/health/ready", tags=["Health"])
+def readiness_check(response: Response):
+    """
+    Readiness probe verifying PostgreSQL connectivity without exposing raw exception text.
+    """
+    db_status = "connected"
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+        finally:
+            db.close()
+    except Exception as exc:
+        db_status = "disconnected"
+        logger.error(f"Auth readiness database probe failed: {type(exc).__name__}", exc_info=True)
+
+    if db_status != "connected":
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {
+            "status": "not_ready",
+            "service": "auth-service",
+            "database": db_status,
+        }
+
+    return {
+        "status": "ready",
+        "service": "auth-service",
+        "database": db_status,
+    }
+
+
+@app.get("/health", tags=["Health"])
+def health_check(response: Response):
+    """Health endpoint checking PostgreSQL connectivity cleanly."""
+    db_healthy = True
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+        finally:
+            db.close()
+    except Exception as exc:
+        db_healthy = False
+        logger.error(f"Auth health database probe failed: {type(exc).__name__}", exc_info=True)
+
+    if not db_healthy:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+    return {
+        "status": "healthy" if db_healthy else "unhealthy",
+        "service": "auth-service",
+        "version": "1.0.0",
+        "database": "connected" if db_healthy else "disconnected",
     }
 
 app.include_router(

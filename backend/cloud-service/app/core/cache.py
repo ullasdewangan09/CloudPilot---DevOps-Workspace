@@ -127,6 +127,7 @@ class RedisCacheManager:
                     max_connections=REDIS_MAX_CONNECTIONS,
                     socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
                     socket_timeout=REDIS_SOCKET_TIMEOUT,
+                    retry_on_timeout=True,
                     decode_responses=True,
                 )
             elif REDIS_URL:
@@ -135,6 +136,7 @@ class RedisCacheManager:
                     max_connections=REDIS_MAX_CONNECTIONS,
                     socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
                     socket_timeout=REDIS_SOCKET_TIMEOUT,
+                    retry_on_timeout=True,
                     decode_responses=True,
                 )
             else:
@@ -145,6 +147,7 @@ class RedisCacheManager:
                     max_connections=REDIS_MAX_CONNECTIONS,
                     socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
                     socket_timeout=REDIS_SOCKET_TIMEOUT,
+                    retry_on_timeout=True,
                     decode_responses=True,
                 )
 

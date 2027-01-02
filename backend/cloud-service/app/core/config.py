@@ -48,6 +48,11 @@ ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
 TESTING = os.getenv("TESTING", "").lower() in ("true", "1", "yes")
 
 DATABASE_URL = os.getenv("TEST_DATABASE_URL") or _required_env("DATABASE_URL")
+DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", 10))
+DB_MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", 20))
+DB_POOL_TIMEOUT = int(os.getenv("DB_POOL_TIMEOUT", 30))
+DB_POOL_RECYCLE = int(os.getenv("DB_POOL_RECYCLE", 1800))
+
 JWT_SECRET = _required_env("JWT_SECRET")
 if JWT_SECRET in {"cloudpilot_secret", "change_this_secret_in_production", "replace_with_a_long_random_secret"} and not TESTING:
     raise RuntimeError("JWT_SECRET uses an insecure placeholder value. Provision a cryptographically strong secret.")

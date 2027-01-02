@@ -17,10 +17,10 @@ CloudPilot follows a microservices architecture:
   - Manages Cloud Provider Accounts (AWS, etc.) connected to individual workspaces.
   - Validates credentials and handles cloud resource interaction.
 - **API Gateway** (`backend/api-gateway`):
-  - Central ingress point routing requests to downstream microservices.
+  - Nginx unprivileged reverse proxy (`http://localhost:8080`, internal-only downstream services) handling `/api/v1/auth/*`, `/api/v1/workspaces*`, and `/api/v1/cloud/*` routing, rate limiting, `2m` payload caps, forwarded headers, and correlation propagation.
 - **Infrastructure Services**:
-  - PostgreSQL (`5432`): Persistent data storage for users, workspaces, memberships, and cloud account credentials.
-  - Redis (`6379`): Token caching, sessions, and asynchronous job queuing.
+  - PostgreSQL 16 (`cloudpilot_pg_data` persistent volume, Alembic schema management via one-shot `db-migrate`).
+  - Redis 7 (`--requirepass` authenticated cache-aside store with LRU eviction).
 
 ---
 
@@ -63,21 +63,24 @@ cp backend/cloud-service/.env.example backend/cloud-service/.env
 
 ## Running with Docker Compose (Recommended)
 
-To start the platform services together:
+To start PostgreSQL, Redis, one-shot `db-migrate`, hardened non-root backend containers, `cloud-sync-worker`, and Nginx `api-gateway`:
 
 ```bash
-# Start all containers in detached mode:
-docker compose up -d
-
-# Rebuild images and start:
+# Required secrets in environment / .env:
+# POSTGRES_PASSWORD, REDIS_PASSWORD, JWT_SECRET, FERNET_KEY
 docker compose up --build -d
+
+# Check container & worker health:
+docker compose ps
 
 # View live container logs:
 docker compose logs -f
 
-# Stop all containers:
+# Stop all containers (preserves postgres volume cloudpilot_pg_data):
 docker compose down
 ```
+
+External API requests enter through the API Gateway at `http://localhost:8080`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production deployment, PostgreSQL backup/restore, Redis security, and local dev vs production configuration differences.
 
 ---
 
