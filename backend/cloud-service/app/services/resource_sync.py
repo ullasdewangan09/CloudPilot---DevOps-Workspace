@@ -21,11 +21,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
-from sqlalchemy import select, update, func, text
+from sqlalchemy import select, update, func, text, or_, and_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.core.config import WORKER_MAX_ATTEMPTS
+from app.core.config import WORKER_MAX_ATTEMPTS, WORKER_JOB_LEASE_SECONDS
 from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     CloudResource,
@@ -229,34 +229,93 @@ class ResourceSyncEngine:
         )
         return self.execute_sync(job.id, regions=regions)
 
-    def recover_zombie_jobs(self, cloud_account_id: uuid.UUID) -> int:
+    def _is_account_and_workspace_active(self, account_id: uuid.UUID, workspace_id: uuid.UUID) -> bool:
+        """Checks in PostgreSQL that both the CloudAccount and its parent Workspace remain active."""
+        row = self.db.execute(
+            text("""
+                SELECT 1
+                FROM cloud_accounts ca
+                JOIN workspaces w ON w.id = ca.workspace_id
+                WHERE ca.id = :account_id
+                  AND w.id = :workspace_id
+                  AND ca.is_active = TRUE
+                  AND w.is_active = TRUE
+            """),
+            {"account_id": account_id, "workspace_id": workspace_id},
+        ).scalar()
+        return bool(row)
+
+    def recover_zombie_jobs(
+        self,
+        cloud_account_id: uuid.UUID,
+        lease_seconds: Optional[int] = None,
+    ) -> int:
         """
-        Detects and fails jobs stuck in RUNNING beyond JOB_TIMEOUT_MINUTES.
-        Returns the number of recovered zombie jobs.
+        Detects and fails genuinely abandoned RUNNING jobs using worker heartbeat age and lease ownership.
+        Never terminates active long-running jobs that have refreshed heartbeat_at within lease_seconds.
+        Legacy in-process jobs without heartbeats fall back to JOB_TIMEOUT_MINUTES.
         """
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=JOB_TIMEOUT_MINUTES)
-        stale_jobs = self.db.query(CloudSyncJob).filter(
-            CloudSyncJob.cloud_account_id == cloud_account_id,
-            CloudSyncJob.status == SyncStatus.RUNNING.value,
-            CloudSyncJob.started_at < cutoff
-        ).all()
+        now_utc = datetime.now(timezone.utc)
+        effective_lease = lease_seconds if lease_seconds is not None else WORKER_JOB_LEASE_SECONDS
+        lease_cutoff = now_utc - timedelta(seconds=effective_lease)
+        legacy_cutoff = now_utc - timedelta(minutes=JOB_TIMEOUT_MINUTES)
+
+        stale_ids = (
+            self.db.execute(
+                select(CloudSyncJob.id)
+                .where(
+                    CloudSyncJob.cloud_account_id == cloud_account_id,
+                    CloudSyncJob.status == SyncStatus.RUNNING.value,
+                    or_(
+                        and_(
+                            CloudSyncJob.heartbeat_at.is_not(None),
+                            CloudSyncJob.heartbeat_at < lease_cutoff,
+                        ),
+                        and_(
+                            CloudSyncJob.heartbeat_at.is_(None),
+                            CloudSyncJob.started_at < legacy_cutoff,
+                        ),
+                    ),
+                )
+                .with_for_update(skip_locked=True)
+            )
+            .scalars()
+            .all()
+        )
+
+        if not stale_ids:
+            return 0
+
+        stale_jobs = (
+            self.db.query(CloudSyncJob)
+            .filter(CloudSyncJob.id.in_(stale_ids))
+            .all()
+        )
 
         recovered_count = 0
         for job in stale_jobs:
+            err_code = "WORKER_LEASE_EXPIRED" if job.heartbeat_at is not None else "ZOMBIE_JOB_TIMEOUT"
             job.status = SyncStatus.FAILED.value
-            job.completed_at = datetime.now(timezone.utc)
+            job.completed_at = now_utc
+            job.heartbeat_at = None
+            job.lease_token = None
             job.errors = list(job.errors or []) + [{
                 "service": "orchestrator",
-                "error": "Job timed out or worker process terminated unexpectedly.",
-                "code": "ZOMBIE_JOB_TIMEOUT",
-                "recovered_at": datetime.now(timezone.utc).isoformat()
+                "error": (
+                    f"Job lease expired (no heartbeat within {effective_lease}s)."
+                    if job.heartbeat_at is not None
+                    else "Job timed out or worker process terminated unexpectedly."
+                ),
+                "code": err_code,
+                "recovered_at": now_utc.isoformat()
             }]
+            job.updated_at = now_utc
             recovered_count += 1
 
         if recovered_count > 0:
             self.db.commit()
             logger.warning(
-                f"Recovered {recovered_count} zombie sync jobs for cloud account {cloud_account_id}."
+                f"Recovered {recovered_count} abandoned sync jobs for cloud account {cloud_account_id}."
             )
             # Invalidate sync status cache for recovered accounts
             try:
@@ -407,8 +466,12 @@ class ResourceSyncEngine:
             logger.warning(f"Failed to invalidate sync status on job start: {exc}")
 
         account = self.db.query(CloudAccount).filter(CloudAccount.id == job.cloud_account_id).first()
-        if not account:
-            return self._fail_job(job, "Cloud account associated with this job no longer exists.")
+        if not account or not self._is_account_and_workspace_active(job.cloud_account_id, job.workspace_id):
+            return self._fail_job(
+                job,
+                "Cloud account or workspace is inactive or deleted.",
+                code="ACCOUNT_OR_WORKSPACE_INACTIVE",
+            )
 
         if account.provider != "aws":
             return self._fail_job(
@@ -638,6 +701,14 @@ class ResourceSyncEngine:
             except LeaseLostError:
                 self.db.rollback()
                 raise
+
+        # Post-claim lifecycle safety: never persist or publish results after account/workspace deactivation
+        if not self._is_account_and_workspace_active(account.id, account.workspace_id):
+            return self._fail_job(
+                job,
+                "Aborted synchronization persistence because cloud account or workspace was deactivated.",
+                code="ACCOUNT_OR_WORKSPACE_INACTIVE",
+            )
 
         total_discovered = 0
         total_inserted = 0

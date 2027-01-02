@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import CloudCostRecord, CostGranularity, InsightSeverity
 from app.schemas.cloud_resource import CostAnomalyListResponse, CostAnomalySchema
 
@@ -51,10 +52,16 @@ class CostAnomalyDetector:
         currency: Optional[str] = None,
         page: int = 1,
         limit: int = 20,
+        include_inactive: bool = False,
     ) -> CostAnomalyListResponse:
         history_start = start_date - timedelta(days=BASELINE_WINDOW_DAYS)
 
-        q = db.query(CloudCostRecord).filter(
+        q = db.query(CloudCostRecord)
+        if not include_inactive:
+            q = q.join(CloudAccount, CloudCostRecord.cloud_account_id == CloudAccount.id).filter(
+                CloudAccount.is_active == True
+            )
+        q = q.filter(
             CloudCostRecord.workspace_id == workspace_id,
             CloudCostRecord.granularity == CostGranularity.DAILY.value,
             CloudCostRecord.usage_date >= history_start,

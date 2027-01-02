@@ -243,6 +243,14 @@ docker compose stop cloud-sync-worker
 # Run Phase 3B.7 tests specifically:
 pytest backend/cloud-service/tests/test_sync_worker.py -v
 
+# Run Phase 3D.2B worker reliability & data integrity tests:
+pytest backend/cloud-service/tests/test_worker_reliability.py -v
+# Lifecycle Guarantees:
+# - Heartbeat-aware zombie recovery respects fresh worker heartbeats (GET /sync/status is read-only)
+# - Trigger endpoints (POST /sync, POST /costs/sync, POST /audit) lock account & reject PENDING/RUNNING (409)
+# - Inactive CloudAccounts or Workspaces fail queued PENDING jobs & abort in-flight persistence
+# - Workspace Cost Analytics filter inactive accounts by default (?include_inactive=true preserves history)
+
 -------------------------------------------------------------------------------
 11. OBSERVABILITY, METRICS & OPERATIONAL HEALTH (PHASE 3B.8 & 3B.8.1)
 -------------------------------------------------------------------------------
@@ -377,7 +385,8 @@ curl "http://localhost:8001/api/v1/cloud/accounts/<account-id>/costs/sync/jobs" 
   -H "Authorization: Bearer <jwt-token>"
 
 # Cost summaries, daily/monthly spending, service breakdown, trends, anomalies & recommendations:
-curl "http://localhost:8001/api/v1/cloud/costs/summary?workspace_id=<workspace-id>" \
+# (Pass &include_inactive=true to include historical records from deactivated cloud accounts)
+curl "http://localhost:8001/api/v1/cloud/costs/summary?workspace_id=<workspace-id>&include_inactive=false" \
   -H "Authorization: Bearer <jwt-token>"
 curl "http://localhost:8001/api/v1/cloud/costs/daily?workspace_id=<workspace-id>" \
   -H "Authorization: Bearer <jwt-token>"

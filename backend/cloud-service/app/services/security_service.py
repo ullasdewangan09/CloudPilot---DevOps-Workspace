@@ -122,8 +122,15 @@ def _query_findings_paginated(
     page: int,
     limit: int,
 ) -> SecurityFindingListResponse:
-    query = db.query(CloudSecurityFinding).filter(
-        CloudSecurityFinding.workspace_id == workspace_id
+    query = (
+        db.query(CloudSecurityFinding)
+        .join(CloudAccount, CloudSecurityFinding.cloud_account_id == CloudAccount.id)
+        .outerjoin(CloudResource, CloudSecurityFinding.resource_id == CloudResource.id)
+        .filter(
+            CloudSecurityFinding.workspace_id == workspace_id,
+            CloudAccount.is_active == True,
+            (CloudSecurityFinding.resource_id.is_(None)) | (CloudResource.is_deleted == False),
+        )
     )
     if cloud_account_id is not None:
         query = query.filter(CloudSecurityFinding.cloud_account_id == cloud_account_id)
@@ -332,10 +339,18 @@ def get_security_finding_detail(
     current_user_id: int,
     finding_id: uuid.UUID,
 ) -> SecurityFindingResponse:
-    """Retrieves a single persisted security finding after verifying workspace membership."""
-    finding = db.query(CloudSecurityFinding).filter(
-        CloudSecurityFinding.id == finding_id
-    ).first()
+    """Retrieves a single persisted security finding after verifying workspace membership and active account/resource."""
+    finding = (
+        db.query(CloudSecurityFinding)
+        .join(CloudAccount, CloudSecurityFinding.cloud_account_id == CloudAccount.id)
+        .outerjoin(CloudResource, CloudSecurityFinding.resource_id == CloudResource.id)
+        .filter(
+            CloudSecurityFinding.id == finding_id,
+            CloudAccount.is_active == True,
+            (CloudSecurityFinding.resource_id.is_(None)) | (CloudResource.is_deleted == False),
+        )
+        .first()
+    )
     if not finding:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -432,9 +447,13 @@ def _compute_workspace_security_summary(
     cat_total: Counter = Counter()
     all_active_findings: List[CloudSecurityFinding] = (
         db.query(CloudSecurityFinding)
+        .join(CloudAccount, CloudSecurityFinding.cloud_account_id == CloudAccount.id)
+        .outerjoin(CloudResource, CloudSecurityFinding.resource_id == CloudResource.id)
         .filter(
             CloudSecurityFinding.workspace_id == workspace_id,
+            CloudAccount.is_active == True,
             CloudSecurityFinding.status == InsightStatus.ACTIVE.value,
+            (CloudSecurityFinding.resource_id.is_(None)) | (CloudResource.is_deleted == False),
         )
         .all()
     )

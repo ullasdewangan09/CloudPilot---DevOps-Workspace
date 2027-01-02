@@ -71,6 +71,7 @@ def read_costs_summary(
     end_date: Optional[date] = Query(default=None),
     currency: Optional[str] = Query(default=None),
     granularity: str = Query(default=CostGranularity.DAILY.value),
+    include_inactive: bool = Query(default=False, description="Include historical costs from deactivated accounts"),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -84,6 +85,7 @@ def read_costs_summary(
         end_date=end_date,
         currency=currency,
         granularity=granularity,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 
@@ -103,6 +105,7 @@ def read_costs_daily(
     currency: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=50, ge=1, le=366),
+    include_inactive: bool = Query(default=False),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -118,6 +121,7 @@ def read_costs_daily(
         currency=currency,
         page=page,
         limit=limit,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 
@@ -137,6 +141,7 @@ def read_costs_monthly(
     currency: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=24, ge=1, le=100),
+    include_inactive: bool = Query(default=False),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -152,6 +157,7 @@ def read_costs_monthly(
         currency=currency,
         page=page,
         limit=limit,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 
@@ -170,6 +176,7 @@ def read_costs_services(
     currency: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
+    include_inactive: bool = Query(default=False),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -184,6 +191,7 @@ def read_costs_services(
         currency=currency,
         page=page,
         limit=limit,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 
@@ -200,6 +208,7 @@ def read_costs_trends(
     start_date: Optional[date] = Query(default=None),
     end_date: Optional[date] = Query(default=None),
     currency: Optional[str] = Query(default=None),
+    include_inactive: bool = Query(default=False),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -212,6 +221,7 @@ def read_costs_trends(
         start_date=start_date,
         end_date=end_date,
         currency=currency,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 
@@ -231,6 +241,7 @@ def read_costs_anomalies(
     currency: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
+    include_inactive: bool = Query(default=False),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -246,6 +257,7 @@ def read_costs_anomalies(
         currency=currency,
         page=page,
         limit=limit,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 
@@ -264,6 +276,7 @@ def read_costs_recommendations(
     currency: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
+    include_inactive: bool = Query(default=False),
     bypass_cache: bool = Query(default=False),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -278,6 +291,7 @@ def read_costs_recommendations(
         currency=currency,
         page=page,
         limit=limit,
+        include_inactive=include_inactive,
         bypass_cache=bypass_cache,
     )
 

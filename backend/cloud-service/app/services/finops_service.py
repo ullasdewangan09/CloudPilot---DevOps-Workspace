@@ -90,14 +90,17 @@ def _validate_optional_account_in_workspace(
     db: Session,
     workspace_id: uuid.UUID,
     cloud_account_id: Optional[uuid.UUID],
+    include_inactive: bool = False,
 ) -> None:
     if cloud_account_id is None:
         return
-    acct = db.query(CloudAccount).filter(
+    q = db.query(CloudAccount).filter(
         CloudAccount.id == cloud_account_id,
         CloudAccount.workspace_id == workspace_id,
-        CloudAccount.is_active == True,
-    ).first()
+    )
+    if not include_inactive:
+        q = q.filter(CloudAccount.is_active == True)
+    acct = q.first()
     if not acct:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -157,14 +160,28 @@ def trigger_account_cost_sync(
     granularity = req.granularity if req else CostGranularity.DAILY.value
 
     CostSyncJobQueue.recover_abandoned_jobs(db, cloud_account_id=account.id)
+
+    # Lock active CloudAccount row continuously across check + insert to prevent concurrent enqueue races
+    locked_account = (
+        db.query(CloudAccount)
+        .filter(CloudAccount.id == account.id, CloudAccount.is_active == True)
+        .with_for_update()
+        .first()
+    )
+    if not locked_account:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cloud account not found.",
+        )
+
     active = db.query(CostSyncJob).filter(
         CostSyncJob.cloud_account_id == account.id,
-        CostSyncJob.status == SyncStatus.RUNNING.value,
+        CostSyncJob.status.in_([SyncStatus.PENDING.value, SyncStatus.RUNNING.value]),
     ).first()
     if active:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"A cost ingestion job ({active.id}) is already running for this cloud account.",
+            detail=f"A cost ingestion job ({active.id}) is already {active.status} for this cloud account.",
         )
 
     engine = CostIngestionEngine(db)
@@ -248,10 +265,11 @@ def get_costs_summary(
     end_date: Optional[date] = None,
     currency: Optional[str] = None,
     granularity: str = CostGranularity.DAILY.value,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> CostSummaryResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date)
     norm_cur = _normalize_currency(currency)
     norm_gran = (granularity or "DAILY").upper().strip()
@@ -268,6 +286,7 @@ def get_costs_summary(
             "end": e_date.isoformat(),
             "currency": norm_cur,
             "granularity": norm_gran,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -277,7 +296,7 @@ def get_costs_summary(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: CostAnalyticsService.get_cost_summary(
-            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, norm_gran
+            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, norm_gran, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )
@@ -294,10 +313,11 @@ def get_costs_daily(
     currency: Optional[str] = None,
     page: int = 1,
     limit: int = 50,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> DailyCostListResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date)
     norm_cur = _normalize_currency(currency)
 
@@ -313,6 +333,7 @@ def get_costs_daily(
             "currency": norm_cur,
             "page": page,
             "limit": limit,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -322,7 +343,7 @@ def get_costs_daily(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: CostAnalyticsService.get_daily_costs(
-            db, workspace_id, s_date, e_date, cloud_account_id, service, norm_cur, page, limit
+            db, workspace_id, s_date, e_date, cloud_account_id, service, norm_cur, page, limit, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )
@@ -339,10 +360,11 @@ def get_costs_monthly(
     currency: Optional[str] = None,
     page: int = 1,
     limit: int = 24,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> MonthlyCostListResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date, default_days=180)
     norm_cur = _normalize_currency(currency)
 
@@ -358,6 +380,7 @@ def get_costs_monthly(
             "currency": norm_cur,
             "page": page,
             "limit": limit,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -367,7 +390,7 @@ def get_costs_monthly(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: CostAnalyticsService.get_monthly_costs(
-            db, workspace_id, s_date, e_date, cloud_account_id, service, norm_cur, page, limit
+            db, workspace_id, s_date, e_date, cloud_account_id, service, norm_cur, page, limit, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )
@@ -383,10 +406,11 @@ def get_costs_services(
     currency: Optional[str] = None,
     page: int = 1,
     limit: int = 20,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> ServiceCostListResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date)
     norm_cur = _normalize_currency(currency)
 
@@ -401,6 +425,7 @@ def get_costs_services(
             "currency": norm_cur,
             "page": page,
             "limit": limit,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -410,7 +435,7 @@ def get_costs_services(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: CostAnalyticsService.get_service_breakdown(
-            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, page, limit
+            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, page, limit, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )
@@ -424,10 +449,11 @@ def get_costs_trends(
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
     currency: Optional[str] = None,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> CostTrendsResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date)
     norm_cur = _normalize_currency(currency)
 
@@ -440,6 +466,7 @@ def get_costs_trends(
             "start": s_date.isoformat(),
             "end": e_date.isoformat(),
             "currency": norm_cur,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -449,7 +476,7 @@ def get_costs_trends(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: CostAnalyticsService.get_cost_trends(
-            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur
+            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )
@@ -466,10 +493,11 @@ def get_costs_anomalies(
     currency: Optional[str] = None,
     page: int = 1,
     limit: int = 20,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> CostAnomalyListResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date)
     norm_cur = _normalize_currency(currency)
 
@@ -485,6 +513,7 @@ def get_costs_anomalies(
             "currency": norm_cur,
             "page": page,
             "limit": limit,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -494,7 +523,7 @@ def get_costs_anomalies(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: CostAnomalyDetector.detect_anomalies(
-            db, workspace_id, s_date, e_date, cloud_account_id, service, norm_cur, page, limit
+            db, workspace_id, s_date, e_date, cloud_account_id, service, norm_cur, page, limit, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )
@@ -510,10 +539,11 @@ def get_costs_recommendations(
     currency: Optional[str] = None,
     page: int = 1,
     limit: int = 20,
+    include_inactive: bool = False,
     bypass_cache: bool = False,
 ) -> FinOpsRecommendationListResponse:
     _require_workspace_access(db, workspace_id, current_user_id, require_write=False)
-    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id)
+    _validate_optional_account_in_workspace(db, workspace_id, cloud_account_id, include_inactive=include_inactive)
     s_date, e_date = _validate_date_window(start_date, end_date)
     norm_cur = _normalize_currency(currency)
 
@@ -528,6 +558,7 @@ def get_costs_recommendations(
             "currency": norm_cur,
             "page": page,
             "limit": limit,
+            "include_inactive": bool(include_inactive),
         },
         ws_generation=ws_gen,
     )
@@ -537,7 +568,7 @@ def get_costs_recommendations(
         get_gen_fn=lambda: cache_manager.get_workspace_generation(workspace_id),
         initial_gen=ws_gen,
         compute_fn=lambda: FinOpsRecommendationEngine.generate_recommendations(
-            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, page, limit
+            db, workspace_id, s_date, e_date, cloud_account_id, norm_cur, page, limit, include_inactive=include_inactive
         ),
         bypass_cache=bypass_cache,
     )

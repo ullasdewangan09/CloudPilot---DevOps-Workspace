@@ -77,6 +77,22 @@ def is_recoverable_cost_error(exc: Exception) -> bool:
     )
 
 
+def _is_account_and_workspace_active(db: Session, account_id: uuid.UUID, workspace_id: uuid.UUID) -> bool:
+    row = db.execute(
+        text("""
+            SELECT 1
+            FROM cloud_accounts ca
+            JOIN workspaces w ON w.id = ca.workspace_id
+            WHERE ca.id = :account_id
+              AND w.id = :workspace_id
+              AND ca.is_active = TRUE
+              AND w.is_active = TRUE
+        """),
+        {"account_id": account_id, "workspace_id": workspace_id},
+    ).scalar()
+    return bool(row)
+
+
 class CostSyncJobQueue:
     """Durable PostgreSQL queue manager for `cost_sync_jobs`."""
 
@@ -84,10 +100,40 @@ class CostSyncJobQueue:
     def claim_next_job(db: Session, worker_id: str) -> Optional[CostSyncJob]:
         now = datetime.now(timezone.utc)
         try:
+            # Fail any queued PENDING cost jobs for deactivated accounts or workspaces
+            db.execute(
+                text("""
+                    UPDATE cost_sync_jobs j
+                    SET status = 'failed',
+                        completed_at = :now,
+                        error_details = COALESCE(j.error_details, '[]'::jsonb) || CAST(:err AS jsonb),
+                        updated_at = :now
+                    FROM cloud_accounts ca
+                    JOIN workspaces w ON w.id = ca.workspace_id
+                    WHERE j.cloud_account_id = ca.id
+                      AND j.status = 'pending'
+                      AND (ca.is_active = FALSE OR w.is_active = FALSE)
+                """),
+                {
+                    "now": now,
+                    "err": '[{"code": "ACCOUNT_OR_WORKSPACE_INACTIVE", "error": "Cancelled queued cost job because cloud account or workspace is inactive."}]',
+                },
+            )
+            db.commit()
+
             running_accounts = (
                 select(CostSyncJob.cloud_account_id)
                 .where(CostSyncJob.status == SyncStatus.RUNNING.value)
             )
+            active_accounts = text("""
+                EXISTS (
+                    SELECT 1 FROM cloud_accounts ca
+                    JOIN workspaces w ON w.id = ca.workspace_id
+                    WHERE ca.id = cost_sync_jobs.cloud_account_id
+                      AND ca.is_active = TRUE
+                      AND w.is_active = TRUE
+                )
+            """)
             claim_stmt = (
                 select(CostSyncJob.id)
                 .where(
@@ -97,6 +143,7 @@ class CostSyncJobQueue:
                         CostSyncJob.next_retry_at <= now,
                     ),
                     CostSyncJob.cloud_account_id.not_in(running_accounts),
+                    active_accounts,
                 )
                 .order_by(CostSyncJob.created_at.asc())
                 .limit(1)
@@ -433,8 +480,8 @@ class CostIngestionEngine:
         self.db.refresh(job)
 
         account = self.db.query(CloudAccount).filter(CloudAccount.id == job.cloud_account_id).first()
-        if not account or not account.is_active:
-            return self._fail_job(job, "Cloud account is missing or inactive.", code="ACCOUNT_INACTIVE")
+        if not account or not _is_account_and_workspace_active(self.db, job.cloud_account_id, job.workspace_id):
+            return self._fail_job(job, "Cloud account or workspace is missing or inactive.", code="ACCOUNT_OR_WORKSPACE_INACTIVE")
         if account.provider != "aws":
             return self._fail_job(job, f"Unsupported provider '{account.provider}' for Cost Explorer.", code="UNSUPPORTED_PROVIDER")
 
@@ -475,6 +522,14 @@ class CostIngestionEngine:
             if not self._acquire_cost_account_lock(account.id):
                 self.db.rollback()
                 raise ConcurrentSyncError(f"Could not acquire cost ingestion lock for account {account.id}")
+
+            # Re-verify account & workspace remain active before persisting billing records
+            if not _is_account_and_workspace_active(self.db, account.id, account.workspace_id):
+                return self._fail_job(
+                    job,
+                    "Aborted cost ingestion persistence because cloud account or workspace was deactivated.",
+                    code="ACCOUNT_OR_WORKSPACE_INACTIVE",
+                )
 
             records_count = 0
             totals_by_currency: Dict[str, Decimal] = {}

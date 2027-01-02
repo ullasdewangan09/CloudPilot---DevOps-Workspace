@@ -451,6 +451,27 @@ class CloudSyncWorker:
                 retry_db.close()
         except Exception as exc:
             logger.exception(f"Fatal error during cost job {job_id}: {exc}")
+            try:
+                fail_db = self.session_factory()
+                try:
+                    engine = CostIngestionEngine(fail_db, worker_id=self.worker_id, lease_token=lease_token)
+                    job_to_fail = fail_db.query(CostSyncJob).filter(CostSyncJob.id == job_id).first()
+                    if job_to_fail and job_to_fail.status == SyncStatus.RUNNING.value:
+                        failed_job = engine._fail_job(
+                            job_to_fail,
+                            f"Cost worker error: {exc}",
+                            code="COST_WORKER_EXECUTION_ERROR",
+                        )
+                        if failed_job:
+                            fail_db.refresh(failed_job)
+                            fail_db.expunge(failed_job)
+                        return failed_job
+                finally:
+                    fail_db.close()
+            except LeaseLostError as lease_err:
+                logger.warning(f"Lost lease failing cost job {job_id}: {lease_err}")
+            except Exception as fail_err:
+                logger.exception(f"Failed to record fatal failure for cost job {job_id}: {fail_err}")
             return None
         finally:
             self._stop_heartbeat()

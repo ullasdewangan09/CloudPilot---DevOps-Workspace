@@ -603,6 +603,64 @@ class DriftDetectionEngine:
                 run.started_at = datetime.now(timezone.utc)
                 db.flush()
 
+        # Verify both CloudAccount and parent Workspace remain active under lock
+        still_active = db.execute(
+            text("""
+                SELECT 1
+                FROM cloud_accounts ca
+                JOIN workspaces w ON w.id = ca.workspace_id
+                WHERE ca.id = :account_id
+                  AND w.id = :workspace_id
+                  AND ca.is_active = TRUE
+                  AND w.is_active = TRUE
+            """),
+            {"account_id": account.id, "workspace_id": account.workspace_id},
+        ).scalar()
+        if not still_active:
+            now_fail = datetime.now(timezone.utc)
+            fail_err = [{
+                "code": "ACCOUNT_OR_WORKSPACE_INACTIVE",
+                "error": "Aborted manual audit execution because cloud account or workspace was deactivated.",
+                "timestamp": now_fail.isoformat(),
+            }]
+            if worker_id and lease_token:
+                res = db.execute(
+                    text("""
+                        UPDATE infrastructure_audit_runs
+                        SET status = 'failed',
+                            completed_at = :completed_at,
+                            heartbeat_at = NULL,
+                            error_details = CAST(:errors AS jsonb),
+                            updated_at = :completed_at
+                        WHERE id = :run_id
+                          AND worker_id = :worker_id
+                          AND lease_token = :lease_token
+                          AND status = 'running'
+                    """),
+                    {
+                        "completed_at": now_fail,
+                        "errors": json.dumps(fail_err),
+                        "run_id": audit_run_id,
+                        "worker_id": worker_id,
+                        "lease_token": lease_token,
+                    },
+                )
+                if res.rowcount == 0:
+                    db.rollback()
+                    raise LeaseLostError(
+                        f"Fencing violation aborting inactive manual audit {audit_run_id}."
+                    )
+                db.commit()
+                db.refresh(run)
+                return run
+            run.status = SyncStatus.FAILED.value
+            run.completed_at = now_fail
+            run.heartbeat_at = None
+            run.error_details = fail_err
+            db.commit()
+            db.refresh(run)
+            return run
+
         now_utc = datetime.now(timezone.utc)
 
         # Optional scope filters saved inside request summary
@@ -837,10 +895,41 @@ class AuditJobQueue:
     def claim_next_job(db: Session, worker_id: str) -> Optional[InfrastructureAuditRun]:
         now = datetime.now(timezone.utc)
         try:
+            # Fail any queued PENDING manual audit jobs for deactivated accounts or workspaces
+            db.execute(
+                text("""
+                    UPDATE infrastructure_audit_runs r
+                    SET status = 'failed',
+                        completed_at = :now,
+                        error_details = COALESCE(r.error_details, '[]'::jsonb) || CAST(:err AS jsonb),
+                        updated_at = :now
+                    FROM cloud_accounts ca
+                    JOIN workspaces w ON w.id = ca.workspace_id
+                    WHERE r.cloud_account_id = ca.id
+                      AND r.status = 'pending'
+                      AND r.trigger_source = 'manual_audit'
+                      AND (ca.is_active = FALSE OR w.is_active = FALSE)
+                """),
+                {
+                    "now": now,
+                    "err": '[{"code": "ACCOUNT_OR_WORKSPACE_INACTIVE", "error": "Cancelled queued manual audit because cloud account or workspace is inactive."}]',
+                },
+            )
+            db.commit()
+
             running_accounts = (
                 select(InfrastructureAuditRun.cloud_account_id)
                 .where(InfrastructureAuditRun.status == SyncStatus.RUNNING.value)
             )
+            active_accounts = text("""
+                EXISTS (
+                    SELECT 1 FROM cloud_accounts ca
+                    JOIN workspaces w ON w.id = ca.workspace_id
+                    WHERE ca.id = infrastructure_audit_runs.cloud_account_id
+                      AND ca.is_active = TRUE
+                      AND w.is_active = TRUE
+                )
+            """)
             claim_stmt = (
                 select(InfrastructureAuditRun.id)
                 .where(
@@ -851,6 +940,7 @@ class AuditJobQueue:
                         InfrastructureAuditRun.next_retry_at <= now,
                     ),
                     InfrastructureAuditRun.cloud_account_id.not_in(running_accounts),
+                    active_accounts,
                 )
                 .order_by(InfrastructureAuditRun.created_at.asc())
                 .limit(1)

@@ -45,12 +45,13 @@ class FinOpsRecommendationEngine:
         currency: Optional[str] = None,
         page: int = 1,
         limit: int = 20,
+        include_inactive: bool = False,
     ) -> FinOpsRecommendationListResponse:
         items: List[FinOpsRecommendationSchema] = []
 
         # 1. High-spending AWS services (>=40% share & >=$50)
         svc_resp = CostAnalyticsService.get_service_breakdown(
-            db, workspace_id, start_date, end_date, cloud_account_id, currency, page=1, limit=50
+            db, workspace_id, start_date, end_date, cloud_account_id, currency, page=1, limit=50, include_inactive=include_inactive
         )
         for svc in svc_resp.items:
             amt = Decimal(svc.unblended_cost)
@@ -86,7 +87,7 @@ class FinOpsRecommendationEngine:
 
         # 2. Cost spike anomalies
         anom_resp = CostAnomalyDetector.detect_anomalies(
-            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, page=1, limit=25
+            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, page=1, limit=25, include_inactive=include_inactive
         )
         for a in anom_resp.items:
             items.append(

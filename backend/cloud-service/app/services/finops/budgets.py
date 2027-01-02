@@ -14,6 +14,7 @@ from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
+from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import (
     Budget,
     BudgetStatus,
@@ -50,12 +51,17 @@ class BudgetService:
         elapsed_days = (eval_date - month_start).days + 1
         eval_month_str = eval_date.strftime("%Y-%m")
 
-        # Query all daily cost records in the evaluation month for this workspace/account scope
-        q = db.query(CloudCostRecord).filter(
-            CloudCostRecord.workspace_id == budget.workspace_id,
-            CloudCostRecord.granularity == CostGranularity.DAILY.value,
-            CloudCostRecord.usage_date >= month_start,
-            CloudCostRecord.usage_date <= eval_date,
+        # Query all daily cost records in the evaluation month for active accounts in scope
+        q = (
+            db.query(CloudCostRecord)
+            .join(CloudAccount, CloudCostRecord.cloud_account_id == CloudAccount.id)
+            .filter(
+                CloudAccount.is_active == True,
+                CloudCostRecord.workspace_id == budget.workspace_id,
+                CloudCostRecord.granularity == CostGranularity.DAILY.value,
+                CloudCostRecord.usage_date >= month_start,
+                CloudCostRecord.usage_date <= eval_date,
+            )
         )
         if budget.cloud_account_id is not None:
             q = q.filter(CloudCostRecord.cloud_account_id == budget.cloud_account_id)

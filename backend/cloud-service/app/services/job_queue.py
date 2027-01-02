@@ -57,12 +57,47 @@ class JobQueueService:
         now = datetime.now(timezone.utc)
 
         try:
+            # Fail any queued PENDING jobs belonging to deactivated accounts or workspaces
+            db.execute(
+                text("""
+                    UPDATE cloud_sync_jobs j
+                    SET status = 'failed',
+                        completed_at = :now,
+                        errors = COALESCE(j.errors, '[]'::jsonb) || CAST(:err_entry AS jsonb),
+                        updated_at = :now
+                    FROM cloud_accounts ca
+                    JOIN workspaces w ON w.id = ca.workspace_id
+                    WHERE j.cloud_account_id = ca.id
+                      AND j.status = 'pending'
+                      AND (ca.is_active = FALSE OR w.is_active = FALSE)
+                """),
+                {
+                    "now": now,
+                    "err_entry": (
+                        '[{"service": "orchestrator", "code": "ACCOUNT_OR_WORKSPACE_INACTIVE", '
+                        '"error": "Cancelled queued job because cloud account or workspace is inactive."}]'
+                    ),
+                },
+            )
+            db.commit()
+
             # Subquery: accounts that already have an active RUNNING job
             # Protects account-level consistency across multiple workers
             running_accounts = (
                 select(CloudSyncJob.cloud_account_id)
                 .where(CloudSyncJob.status == SyncStatus.RUNNING.value)
             )
+
+            # Only eligible jobs for active CloudAccounts in active Workspaces
+            active_accounts = text("""
+                EXISTS (
+                    SELECT 1 FROM cloud_accounts ca
+                    JOIN workspaces w ON w.id = ca.workspace_id
+                    WHERE ca.id = cloud_sync_jobs.cloud_account_id
+                      AND ca.is_active = TRUE
+                      AND w.is_active = TRUE
+                )
+            """)
 
             # Atomic claim query using row-level exclusive lock with skip locked
             claim_stmt = (
@@ -73,7 +108,8 @@ class JobQueueService:
                         CloudSyncJob.next_retry_at.is_(None),
                         CloudSyncJob.next_retry_at <= now
                     ),
-                    CloudSyncJob.cloud_account_id.not_in(running_accounts)
+                    CloudSyncJob.cloud_account_id.not_in(running_accounts),
+                    active_accounts,
                 )
                 .order_by(CloudSyncJob.created_at.asc())
                 .limit(1)

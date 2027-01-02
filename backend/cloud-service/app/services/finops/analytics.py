@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.models.cloud_account import CloudAccount
 from app.models.cloud_resource import CloudCostRecord, CostGranularity
 from app.schemas.cloud_resource import (
     CostSummaryResponse,
@@ -57,8 +58,14 @@ def _filtered_cost_query(
     service: Optional[str] = None,
     currency: Optional[str] = None,
     granularity: str = CostGranularity.DAILY.value,
+    include_inactive: bool = False,
 ):
-    q = db.query(CloudCostRecord).filter(
+    q = db.query(CloudCostRecord)
+    if not include_inactive:
+        q = q.join(CloudAccount, CloudCostRecord.cloud_account_id == CloudAccount.id).filter(
+            CloudAccount.is_active == True
+        )
+    q = q.filter(
         CloudCostRecord.workspace_id == workspace_id,
         CloudCostRecord.granularity == granularity,
         CloudCostRecord.usage_date >= start_date,
@@ -85,9 +92,10 @@ class CostAnalyticsService:
         cloud_account_id: Optional[uuid.UUID] = None,
         currency: Optional[str] = None,
         granularity: str = CostGranularity.DAILY.value,
+        include_inactive: bool = False,
     ) -> CostSummaryResponse:
         rows: List[CloudCostRecord] = _filtered_cost_query(
-            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, granularity
+            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, granularity, include_inactive=include_inactive
         ).all()
 
         if not rows:
@@ -177,9 +185,10 @@ class CostAnalyticsService:
         currency: Optional[str] = None,
         page: int = 1,
         limit: int = 50,
+        include_inactive: bool = False,
     ) -> DailyCostListResponse:
         rows: List[CloudCostRecord] = _filtered_cost_query(
-            db, workspace_id, start_date, end_date, cloud_account_id, service, currency, CostGranularity.DAILY.value
+            db, workspace_id, start_date, end_date, cloud_account_id, service, currency, CostGranularity.DAILY.value, include_inactive=include_inactive
         ).all()
 
         grouped: Dict[Tuple[date, str], Dict[str, Any]] = defaultdict(
@@ -230,14 +239,15 @@ class CostAnalyticsService:
         currency: Optional[str] = None,
         page: int = 1,
         limit: int = 24,
+        include_inactive: bool = False,
     ) -> MonthlyCostListResponse:
         # Aggregate from DAILY rows cleanly (falls back to MONTHLY records if no DAILY rows exist)
         rows: List[CloudCostRecord] = _filtered_cost_query(
-            db, workspace_id, start_date, end_date, cloud_account_id, service, currency, CostGranularity.DAILY.value
+            db, workspace_id, start_date, end_date, cloud_account_id, service, currency, CostGranularity.DAILY.value, include_inactive=include_inactive
         ).all()
         if not rows:
             rows = _filtered_cost_query(
-                db, workspace_id, start_date, end_date, cloud_account_id, service, currency, CostGranularity.MONTHLY.value
+                db, workspace_id, start_date, end_date, cloud_account_id, service, currency, CostGranularity.MONTHLY.value, include_inactive=include_inactive
             ).all()
 
         grouped: Dict[Tuple[str, str], Dict[str, Any]] = defaultdict(
@@ -286,9 +296,10 @@ class CostAnalyticsService:
         currency: Optional[str] = None,
         page: int = 1,
         limit: int = 20,
+        include_inactive: bool = False,
     ) -> ServiceCostListResponse:
         rows: List[CloudCostRecord] = _filtered_cost_query(
-            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, CostGranularity.DAILY.value
+            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, CostGranularity.DAILY.value, include_inactive=include_inactive
         ).all()
 
         totals_by_cur: Dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
@@ -340,16 +351,17 @@ class CostAnalyticsService:
         end_date: date,
         cloud_account_id: Optional[uuid.UUID] = None,
         currency: Optional[str] = None,
+        include_inactive: bool = False,
     ) -> CostTrendsResponse:
         span_days = (end_date - start_date).days + 1
         prev_end = start_date - timedelta(days=1)
         prev_start = prev_end - timedelta(days=span_days - 1)
 
         cur_rows = _filtered_cost_query(
-            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, CostGranularity.DAILY.value
+            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, CostGranularity.DAILY.value, include_inactive=include_inactive
         ).all()
         prev_rows = _filtered_cost_query(
-            db, workspace_id, prev_start, prev_end, cloud_account_id, None, currency, CostGranularity.DAILY.value
+            db, workspace_id, prev_start, prev_end, cloud_account_id, None, currency, CostGranularity.DAILY.value, include_inactive=include_inactive
         ).all()
 
         cur_by_cur: Dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
@@ -411,7 +423,7 @@ class CostAnalyticsService:
             )
 
         daily_resp = CostAnalyticsService.get_daily_costs(
-            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, page=1, limit=366
+            db, workspace_id, start_date, end_date, cloud_account_id, None, currency, page=1, limit=366, include_inactive=include_inactive
         )
 
         return CostTrendsResponse(

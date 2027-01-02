@@ -2,8 +2,9 @@ import logging
 import uuid
 from typing import Tuple, Optional, List, Any
 
+from datetime import datetime, timezone
 from fastapi import BackgroundTasks, HTTPException, status
-from sqlalchemy import Column, Integer, String, Boolean, or_, func
+from sqlalchemy import Column, Integer, String, Boolean, or_, func, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session, declarative_base
 
@@ -266,11 +267,11 @@ def delete_cloud_account(
     current_user_id: int,
     account_id: uuid.UUID
 ) -> None:
-    """Soft delete — sets is_active=False to preserve audit history."""
+    """Soft delete — sets is_active=False and cancels queued PENDING jobs while preserving history."""
     account = db.query(CloudAccount).filter(
         CloudAccount.id == account_id,
         CloudAccount.is_active == True
-    ).first()
+    ).with_for_update().first()
 
     if not account:
         raise HTTPException(
@@ -280,7 +281,32 @@ def delete_cloud_account(
 
     _require_workspace_access(db, account.workspace_id, current_user_id, require_write=True)
 
+    now_utc = datetime.now(timezone.utc)
     account.is_active = False
+
+    # Cancel any queued PENDING jobs across all 3 durable queues immediately
+    for tbl, err_col in (
+        ("cloud_sync_jobs", "errors"),
+        ("cost_sync_jobs", "error_details"),
+        ("infrastructure_audit_runs", "error_details"),
+    ):
+        db.execute(
+            text(f"""
+                UPDATE {tbl}
+                SET status = 'failed',
+                    completed_at = :now,
+                    {err_col} = COALESCE({err_col}, '[]'::jsonb) || CAST(:err AS jsonb),
+                    updated_at = :now
+                WHERE cloud_account_id = :account_id
+                  AND status = 'pending'
+            """),
+            {
+                "now": now_utc,
+                "account_id": account.id,
+                "err": '[{"code": "ACCOUNT_DEACTIVATED", "error": "Cancelled queued job after cloud account deactivation."}]',
+            },
+        )
+
     db.commit()
 
     # Invalidate cache for deactivated account
@@ -384,19 +410,32 @@ def trigger_account_sync(
 
     engine = ResourceSyncEngine(db)
 
-    # Clean up any zombie jobs older than timeout limit
+    # Recover only genuinely abandoned jobs BEFORE acquiring continuous enqueue lock
     engine.recover_zombie_jobs(account.id)
 
-    # Check for active running synchronization to prevent state corruption
+    # Lock CloudAccount row continuously across active check + job creation
+    locked_account = (
+        db.query(CloudAccount)
+        .filter(CloudAccount.id == account.id, CloudAccount.is_active == True)
+        .with_for_update()
+        .first()
+    )
+    if not locked_account:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cloud account not found"
+        )
+
+    # Reject any overlapping PENDING or RUNNING synchronization job
     active_job = db.query(CloudSyncJob).filter(
         CloudSyncJob.cloud_account_id == account.id,
-        CloudSyncJob.status == SyncStatus.RUNNING.value
+        CloudSyncJob.status.in_([SyncStatus.PENDING.value, SyncStatus.RUNNING.value])
     ).first()
 
     if active_job:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"A synchronization job ({active_job.id}) is already running for this cloud account."
+            detail=f"A synchronization job ({active_job.id}) is already {active_job.status} for this cloud account."
         )
 
     # Create the CloudSyncJob in PENDING state with correlation context
@@ -455,10 +494,7 @@ def get_sync_status(
             except Exception as exc:
                 logger.warning(f"Malformed sync status cache for key '{cache_key}': {exc}.")
 
-    # 2. Query PostgreSQL (Source of Truth)
-    engine = ResourceSyncEngine(db)
-    engine.recover_zombie_jobs(account.id)
-
+    # 2. Query PostgreSQL (Source of Truth) — strictly read-only, zero DB mutations
     active_job = db.query(CloudSyncJob).filter(
         CloudSyncJob.cloud_account_id == account.id,
         CloudSyncJob.status == SyncStatus.RUNNING.value
